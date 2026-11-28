@@ -1,0 +1,927 @@
+name: Build StrudsSpawners JAR
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Generate Plugin Source & Config
+        run: |
+          rm -rf src target pom.xml
+          mkdir -p src/main/java/com/strudsen/spawners src/main/resources
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudsSpawners
+          version: 1.0.0
+          main: com.strudsen.spawners.StrudsSpawners
+          api-version: '1.21'
+          description: Virtual DonutSMP-style stackable spawners with Silk Touch mining and doubled drop rates
+          softdepend: [DonutEconomy, StrudSMPCore]
+          commands:
+            givespawner:
+              description: Give a custom stacked spawner item
+              usage: /givespawner <player> <mob> [amount]
+              permission: strudsspawners.admin
+          permissions:
+            strudsspawners.admin:
+              description: Admin spawner commands
+              default: op
+          EOF
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.strudsen</groupId>
+              <artifactId>StrudsSpawners</artifactId>
+              <version>1.0.0</version>
+              <packaging>jar</packaging>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.13.0</version>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+          EOF
+
+          cat << 'EOF' > src/main/java/com/strudsen/spawners/StrudsSpawners.java
+          package com.strudsen.spawners;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+          import org.bukkit.Bukkit;
+          import org.bukkit.Location;
+          import org.bukkit.Material;
+          import org.bukkit.NamespacedKey;
+          import org.bukkit.Sound;
+          import org.bukkit.World;
+          import org.bukkit.block.Block;
+          import org.bukkit.block.CreatureSpawner;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabCompleter;
+          import org.bukkit.configuration.ConfigurationSection;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.enchantments.Enchantment;
+          import org.bukkit.entity.EntityType;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.block.BlockBreakEvent;
+          import org.bukkit.event.block.BlockExplodeEvent;
+          import org.bukkit.event.block.BlockPlaceEvent;
+          import org.bukkit.event.entity.EntityExplodeEvent;
+          import org.bukkit.event.entity.SpawnerSpawnEvent;
+          import org.bukkit.event.inventory.InventoryClickEvent;
+          import org.bukkit.event.inventory.InventoryCloseEvent;
+          import org.bukkit.event.player.PlayerInteractEvent;
+          import org.bukkit.inventory.EquipmentSlot;
+          import org.bukkit.inventory.Inventory;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.BlockStateMeta;
+          import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.persistence.PersistentDataContainer;
+          import org.bukkit.persistence.PersistentDataType;
+          import org.bukkit.plugin.Plugin;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.jetbrains.annotations.NotNull;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.lang.reflect.Method;
+          import java.util.*;
+          import java.util.concurrent.ThreadLocalRandom;
+
+          public class StrudsSpawners extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
+
+              private static final int PAGE_SLOTS = 45;
+              private static final int MAX_PAGES = 5; // 225 item stacks max capacity per spawner stack
+
+              private File dataFile;
+              private YamlConfiguration dataConfig;
+
+              private final Map<String, StackedSpawner> spawners = new HashMap<>();
+              private final Map<UUID, OpenSession> openMenus = new HashMap<>();
+
+              private NamespacedKey spawnerTypeKey;
+              private NamespacedKey guiActionKey;
+
+              @Override
+              public void onEnable() {
+                  this.spawnerTypeKey = new NamespacedKey(this, "spawner_mob_type");
+                  this.guiActionKey = new NamespacedKey(this, "spawner_gui_action");
+                  this.dataFile = new File(getDataFolder(), "spawners.yml");
+                  loadAll();
+
+                  if (getCommand("givespawner") != null) {
+                      getCommand("givespawner").setExecutor(this);
+                      getCommand("givespawner").setTabCompleter(this);
+                  }
+                  getServer().getPluginManager().registerEvents(this, this);
+
+                  // Generate virtual loot every 5 seconds (100 ticks) with doubled diminishing-returns rate
+                  Bukkit.getScheduler().runTaskTimer(this, this::tickLootGeneration, 100L, 100L);
+
+                  // Auto-save every 2 minutes
+                  Bukkit.getScheduler().runTaskTimer(this, this::saveAll, 2400L, 2400L);
+
+                  getLogger().info("StrudsSpawners enabled! Virtual loot, Silk Touch mining & 2x drop rates active.");
+              }
+
+              @Override
+              public void onDisable() {
+                  saveAll();
+              }
+
+              // ==================== VANILLA MOB SPAWN BLOCK ====================
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onSpawnerSpawn(SpawnerSpawnEvent event) {
+                  // Disable vanilla mob spawning from spawners completely
+                  event.setCancelled(true);
+              }
+
+              // ==================== PLACE & SHIFT+RIGHT-CLICK STACKING ====================
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onBlockPlace(BlockPlaceEvent event) {
+                  ItemStack item = event.getItemInHand();
+                  if (item.getType() != Material.SPAWNER) return;
+
+                  EntityType mobType = getSpawnerItemType(item);
+                  Block placed = event.getBlockPlaced();
+                  if (placed.getState() instanceof CreatureSpawner cs) {
+                      cs.setSpawnedType(mobType);
+                      cs.update(true, false);
+                  }
+
+                  Player player = event.getPlayer();
+                  int countToPlace = 1;
+
+                  // If sneaking while placing a new spawner, place the entire stack in hand at once
+                  if (player.isSneaking() && item.getAmount() > 1) {
+                      countToPlace = item.getAmount();
+                      int finalCount = countToPlace;
+                      Bukkit.getScheduler().runTask(this, () -> {
+                          if (event.getHand() == EquipmentSlot.HAND) {
+                              player.getInventory().setItemInMainHand(null);
+                          } else {
+                              player.getInventory().setItemInOffHand(null);
+                          }
+                      });
+                  }
+
+                  String key = locKey(placed.getLocation());
+                  StackedSpawner ss = new StackedSpawner(placed.getLocation(), mobType, countToPlace);
+                  spawners.put(key, ss);
+                  saveAll();
+
+                  player.sendMessage(Component.text("Placed ", NamedTextColor.GREEN)
+                          .append(Component.text(countToPlace + "x " + formatMobName(mobType) + " Spawner", NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text(".", NamedTextColor.GREEN)));
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onSpawnerInteract(PlayerInteractEvent event) {
+                  if (event.getHand() != EquipmentSlot.HAND) return;
+                  if (event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+
+                  Block block = event.getClickedBlock();
+                  if (block == null || block.getType() != Material.SPAWNER) return;
+
+                  event.setCancelled(true);
+                  Player player = event.getPlayer();
+                  StackedSpawner ss = getOrRegisterSpawner(block);
+                  ItemStack hand = player.getInventory().getItemInMainHand();
+
+                  // Shift + Right-Click with spawners in hand -> auto-stack entire hand into this spawner
+                  if (player.isSneaking() && hand.getType() == Material.SPAWNER) {
+                      EntityType handType = getSpawnerItemType(hand);
+                      if (handType != ss.mobType) {
+                          player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1f, 1f);
+                          player.sendMessage(Component.text("You can only stack ", NamedTextColor.RED)
+                                  .append(Component.text(formatMobName(ss.mobType) + " Spawners", NamedTextColor.GOLD))
+                                  .append(Component.text(" into this spawner!", NamedTextColor.RED)));
+                          return;
+                      }
+
+                      int added = hand.getAmount();
+                      ss.count += added;
+                      player.getInventory().setItemInMainHand(null);
+                      saveAll();
+
+                      player.playSound(block.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1f, 1.3f);
+                      player.sendMessage(Component.text("Stacked +" + added + " spawners! Total: ", NamedTextColor.GREEN)
+                              .append(Component.text(ss.count + " " + formatMobName(ss.mobType) + " Spawners", NamedTextColor.GOLD, TextDecoration.BOLD)));
+                      return;
+                  }
+
+                  // Regular Right-Click -> open virtual loot GUI
+                  openSpawnerGUI(player, ss, 0);
+              }
+
+              // ==================== SILK TOUCH MINING PROTECTION ====================
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onSpawnerBreak(BlockBreakEvent event) {
+                  Block block = event.getBlock();
+                  if (block.getType() != Material.SPAWNER) return;
+
+                  Player player = event.getPlayer();
+                  ItemStack tool = player.getInventory().getItemInMainHand();
+
+                  if (!tool.containsEnchantment(Enchantment.SILK_TOUCH)) {
+                      event.setCancelled(true);
+                      player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1f, 0.9f);
+                      player.sendMessage(Component.text("You need a ", NamedTextColor.RED)
+                              .append(Component.text("Silk Touch", NamedTextColor.GOLD, TextDecoration.BOLD))
+                              .append(Component.text(" pickaxe to mine spawners!", NamedTextColor.RED)));
+                      return;
+                  }
+
+                  event.setDropItems(false);
+                  event.setExpToDrop(0);
+
+                  StackedSpawner ss = getOrRegisterSpawner(block);
+                  EntityType type = ss.mobType;
+
+                  // Drop 1 spawner per mine (or whole stack if sneaking)
+                  int dropAmount = player.isSneaking() ? ss.count : 1;
+                  ss.count -= dropAmount;
+
+                  if (ss.count > 0) {
+                      // Keep the spawner block intact with remaining stack count
+                      event.setCancelled(true);
+                      saveAll();
+                      player.sendMessage(Component.text("Mined " + dropAmount + "x " + formatMobName(type) + " Spawner! (", NamedTextColor.GREEN)
+                              .append(Component.text(ss.count + " remaining in stack", NamedTextColor.YELLOW))
+                              .append(Component.text(")", NamedTextColor.GREEN)));
+                  } else {
+                      // Drop any remaining virtual loot on the ground and remove spawner
+                      for (ItemStack loot : ss.items) {
+                          if (loot != null && !loot.getType().isAir()) {
+                              block.getWorld().dropItemNaturally(block.getLocation().add(0.5, 0.5, 0.5), loot.clone());
+                          }
+                      }
+                      spawners.remove(locKey(block.getLocation()));
+                      saveAll();
+                      player.sendMessage(Component.text("Mined " + dropAmount + "x " + formatMobName(type) + " Spawner!", NamedTextColor.GREEN));
+                  }
+
+                  // Drop the physical spawner items in stacks of up to 64
+                  int remaining = dropAmount;
+                  while (remaining > 0) {
+                      int stackSize = Math.min(64, remaining);
+                      remaining -= stackSize;
+                      ItemStack drop = createSpawnerItem(type, stackSize);
+                      block.getWorld().dropItemNaturally(block.getLocation().add(0.5, 0.5, 0.5), drop);
+                  }
+              }
+
+              @EventHandler(ignoreCancelled = true)
+              public void onEntityExplode(EntityExplodeEvent event) {
+                  event.blockList().removeIf(b -> b.getType() == Material.SPAWNER);
+              }
+
+              @EventHandler(ignoreCancelled = true)
+              public void onBlockExplode(BlockExplodeEvent event) {
+                  event.blockList().removeIf(b -> b.getType() == Material.SPAWNER);
+              }
+
+              // ==================== LOOT GENERATION (DOUBLED RATES + DIMINISHING RETURNS) ====================
+              private void tickLootGeneration() {
+                  if (spawners.isEmpty()) return;
+
+                  for (StackedSpawner ss : spawners.values()) {
+                      Location loc = ss.toLocation();
+                      if (loc == null || !loc.getChunk().isLoaded()) continue;
+                      if (ss.isCompletelyFull()) continue;
+
+                      // Diminishing returns formula from reference screenshot, DOUBLED:
+                      // Small stacks: ~4.6 items/min per spawner; 1000-stack: ~1.8 items/min per spawner
+                      double ratePerMinPerSpawner = 4.6 / (1.0 + Math.pow(ss.count / 650.0, 0.75));
+                      double itemsPerMinute = ss.count * ratePerMinPerSpawner;
+                      double expectedItemsThisTick = itemsPerMinute / 12.0; // 12 five-second ticks per minute
+
+                      ss.fractionalProgress += expectedItemsThisTick;
+                      int wholeCycles = (int) ss.fractionalProgress;
+                      if (wholeCycles <= 0) continue;
+
+                      ss.fractionalProgress -= wholeCycles;
+                      generateDropsForMob(ss, wholeCycles);
+                  }
+
+                  // Refresh open GUIs live
+                  for (Map.Entry<UUID, OpenSession> entry : new HashMap<>(openMenus).entrySet()) {
+                      Player p = Bukkit.getPlayer(entry.getKey());
+                      if (p == null || !p.isOnline()) {
+                          openMenus.remove(entry.getKey());
+                          continue;
+                      }
+                      OpenSession session = entry.getValue();
+                      StackedSpawner ss = spawners.get(session.spawnerKey);
+                      if (ss != null) {
+                          renderSpawnerInventory(p.getOpenInventory().getTopInventory(), ss, session.page);
+                      }
+                  }
+              }
+
+              private void generateDropsForMob(StackedSpawner ss, int cycles) {
+                  ThreadLocalRandom rand = ThreadLocalRandom.current();
+                  // Cap single-tick loop iterations while scaling quantities cleanly
+                  int loops = Math.min(cycles, 50);
+                  int multiplier = Math.max(1, cycles / loops);
+
+                  for (int i = 0; i < loops; i++) {
+                      if (ss.isCompletelyFull()) break;
+
+                      switch (ss.mobType) {
+                          case SKELETON -> {
+                              ss.addItem(new ItemStack(Material.BONE, rand.nextInt(1, 3) * multiplier));
+                              ss.addItem(new ItemStack(Material.ARROW, rand.nextInt(1, 3) * multiplier));
+                          }
+                          case ZOMBIE, HUSK, DROWNED -> {
+                              ss.addItem(new ItemStack(Material.ROTTEN_FLESH, rand.nextInt(1, 3) * multiplier));
+                              if (rand.nextInt(40) == 0) ss.addItem(new ItemStack(Material.IRON_INGOT, multiplier));
+                          }
+                          case CREEPER -> ss.addItem(new ItemStack(Material.GUNPOWDER, rand.nextInt(1, 3) * multiplier));
+                          case SPIDER, CAVE_SPIDER -> {
+                              ss.addItem(new ItemStack(Material.STRING, rand.nextInt(1, 3) * multiplier));
+                              if (rand.nextInt(3) == 0) ss.addItem(new ItemStack(Material.SPIDER_EYE, multiplier));
+                          }
+                          case ENDERMAN -> ss.addItem(new ItemStack(Material.ENDER_PEARL, multiplier));
+                          case BLAZE -> ss.addItem(new ItemStack(Material.BLAZE_ROD, multiplier));
+                          case IRON_GOLEM -> {
+                              ss.addItem(new ItemStack(Material.IRON_INGOT, rand.nextInt(3, 6) * multiplier));
+                              if (rand.nextInt(2) == 0) ss.addItem(new ItemStack(Material.POPPY, multiplier));
+                          }
+                          case COW, MOOSHROOM -> {
+                              ss.addItem(new ItemStack(Material.BEEF, rand.nextInt(1, 4) * multiplier));
+                              ss.addItem(new ItemStack(Material.LEATHER, rand.nextInt(1, 3) * multiplier));
+                          }
+                          case PIG -> ss.addItem(new ItemStack(Material.PORKCHOP, rand.nextInt(1, 4) * multiplier));
+                          case SHEEP -> {
+                              ss.addItem(new ItemStack(Material.MUTTON, rand.nextInt(1, 3) * multiplier));
+                              ss.addItem(new ItemStack(Material.WHITE_WOOL, multiplier));
+                          }
+                          case CHICKEN -> {
+                              ss.addItem(new ItemStack(Material.CHICKEN, multiplier));
+                              ss.addItem(new ItemStack(Material.FEATHER, rand.nextInt(1, 3) * multiplier));
+                          }
+                          case ZOMBIFIED_PIGLIN -> {
+                              ss.addItem(new ItemStack(Material.GOLD_NUGGET, rand.nextInt(1, 4) * multiplier));
+                              ss.addItem(new ItemStack(Material.ROTTEN_FLESH, multiplier));
+                              if (rand.nextInt(35) == 0) ss.addItem(new ItemStack(Material.GOLD_INGOT, multiplier));
+                          }
+                          case WITCH -> {
+                              Material[] drops = {Material.GLOWSTONE_DUST, Material.REDSTONE, Material.SUGAR, Material.GUNPOWDER, Material.GLASS_BOTTLE};
+                              ss.addItem(new ItemStack(drops[rand.nextInt(drops.length)], rand.nextInt(1, 3) * multiplier));
+                          }
+                          case SLIME -> ss.addItem(new ItemStack(Material.SLIME_BALL, rand.nextInt(1, 3) * multiplier));
+                          case MAGMA_CUBE -> ss.addItem(new ItemStack(Material.MAGMA_CREAM, multiplier));
+                          case WITHER_SKELETON -> {
+                              ss.addItem(new ItemStack(Material.COAL, multiplier));
+                              ss.addItem(new ItemStack(Material.BONE, rand.nextInt(1, 3) * multiplier));
+                              if (rand.nextInt(40) == 0) ss.addItem(new ItemStack(Material.WITHER_SKELETON_SKULL, 1));
+                          }
+                          case GUARDIAN -> {
+                              ss.addItem(new ItemStack(Material.PRISMARINE_SHARD, rand.nextInt(1, 3) * multiplier));
+                              if (rand.nextInt(3) == 0) ss.addItem(new ItemStack(Material.PRISMARINE_CRYSTALS, multiplier));
+                          }
+                          case GHAST -> {
+                              ss.addItem(new ItemStack(Material.GUNPOWDER, rand.nextInt(1, 3) * multiplier));
+                              if (rand.nextInt(2) == 0) ss.addItem(new ItemStack(Material.GHAST_TEAR, multiplier));
+                          }
+                          case SHULKER -> {
+                              if (rand.nextInt(2) == 0) ss.addItem(new ItemStack(Material.SHULKER_SHELL, multiplier));
+                          }
+                          default -> ss.addItem(new ItemStack(Material.BONE, multiplier));
+                      }
+                  }
+              }
+
+              // ==================== SPAWNER GUI (MATCHING SCREENSHOTS 1-3) ====================
+              public void openSpawnerGUI(Player player, StackedSpawner ss, int page) {
+                  int safePage = Math.max(0, Math.min(page, MAX_PAGES - 1));
+                  String title = ss.count + " " + ss.mobType.name().replace('_', ' ') + " SPAWNER";
+                  Inventory inv = Bukkit.createInventory(null, 54, Component.text(title));
+
+                  renderSpawnerInventory(inv, ss, safePage);
+                  openMenus.put(player.getUniqueId(), new OpenSession(locKey(ss.toLocation()), safePage));
+                  player.openInventory(inv);
+              }
+
+              private void renderSpawnerInventory(Inventory inv, StackedSpawner ss, int page) {
+                  // Slots 0..44: Virtual loot items for this page
+                  int startIdx = page * PAGE_SLOTS;
+                  for (int slot = 0; slot < PAGE_SLOTS; slot++) {
+                      int itemIdx = startIdx + slot;
+                      if (itemIdx < ss.items.size()) {
+                          inv.setItem(slot, ss.items.get(itemIdx).clone());
+                      } else {
+                          inv.setItem(slot, null);
+                      }
+                  }
+
+                  // Clear bottom toolbar slots
+                  for (int slot = 45; slot < 54; slot++) {
+                      inv.setItem(slot, null);
+                  }
+
+                  // Slot 48: Gold Ingot -> Sell All Loot
+                  inv.setItem(48, createGuiButton(
+                          Material.GOLD_INGOT,
+                          Component.text("Sell All", NamedTextColor.GOLD, TextDecoration.BOLD),
+                          List.of(Component.text("Click to sell all loot", NamedTextColor.GRAY)),
+                          "SELL_ALL"
+                  ));
+
+                  // Slot 49: Mob Head -> Spawner Count & Percentage Filled (exact layout from Screenshot 2)
+                  int percent = ss.getFilledPercent();
+                  Material headMat = getHeadForMob(ss.mobType);
+                  String prettyMob = ss.mobType.name().replace('_', ' ');
+                  inv.setItem(49, createGuiButton(
+                          headMat,
+                          Component.text(ss.count + " " + prettyMob + " Spawner", NamedTextColor.GREEN),
+                          List.of(Component.text("(" + percent + "% filled)", NamedTextColor.GREEN)),
+                          "INFO"
+                  ));
+
+                  // Slot 50: Dropper -> Drop Loot (exact layout from Screenshot 3)
+                  inv.setItem(50, createGuiButton(
+                          Material.DROPPER,
+                          Component.text("Drop Loot", NamedTextColor.WHITE),
+                          List.of(Component.text("Click to drop all loot on the page", NamedTextColor.GRAY, TextDecoration.ITALIC)),
+                          "DROP_PAGE"
+                  ));
+
+                  // Slot 45: Previous Page arrow if on page > 0
+                  if (page > 0) {
+                      inv.setItem(45, createGuiButton(
+                              Material.ARROW,
+                              Component.text("Previous Page", NamedTextColor.YELLOW),
+                              List.of(Component.text("Page " + page + " / " + MAX_PAGES, NamedTextColor.GRAY)),
+                              "PREV_PAGE"
+                      ));
+                  }
+
+                  // Slot 53: Next Page arrow appears when current page is full (45 stacks) or more pages exist
+                  boolean pageFull = ss.items.size() >= (page + 1) * PAGE_SLOTS;
+                  if (page < MAX_PAGES - 1 && pageFull) {
+                      inv.setItem(53, createGuiButton(
+                              Material.ARROW,
+                              Component.text("Next", NamedTextColor.GREEN),
+                              List.of(Component.text("Go to page " + (page + 2), NamedTextColor.GRAY)),
+                              "NEXT_PAGE"
+                      ));
+                  }
+              }
+
+              @EventHandler
+              public void onInventoryClick(InventoryClickEvent event) {
+                  if (!(event.getWhoClicked() instanceof Player player)) return;
+                  OpenSession session = openMenus.get(player.getUniqueId());
+                  if (session == null) return;
+
+                  StackedSpawner ss = spawners.get(session.spawnerKey);
+                  if (ss == null) {
+                      player.closeInventory();
+                      return;
+                  }
+
+                  // Prevent shift-clicking items FROM player inventory INTO the spawner storage
+                  if (event.getClickedInventory() != null && event.getClickedInventory().equals(player.getInventory())) {
+                      if (event.isShiftClick()) {
+                          event.setCancelled(true);
+                      }
+                      return;
+                  }
+
+                  event.setCancelled(true);
+                  int slot = event.getSlot();
+
+                  // Clicking an item in slots 0..44 lets the player withdraw that loot stack
+                  if (slot >= 0 && slot < PAGE_SLOTS) {
+                      int idx = session.page * PAGE_SLOTS + slot;
+                      if (idx < ss.items.size()) {
+                          ItemStack taken = ss.items.remove(idx);
+                          Map<Integer, ItemStack> leftover = player.getInventory().addItem(taken);
+                          for (ItemStack rem : leftover.values()) {
+                              player.getWorld().dropItemNaturally(player.getLocation(), rem);
+                          }
+                          player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.7f, 1.2f);
+                          renderSpawnerInventory(event.getInventory(), ss, session.page);
+                      }
+                      return;
+                  }
+
+                  ItemStack clicked = event.getCurrentItem();
+                  if (clicked == null || !clicked.hasItemMeta()) return;
+                  String action = clicked.getItemMeta().getPersistentDataContainer().get(guiActionKey, PersistentDataType.STRING);
+                  if (action == null) return;
+
+                  switch (action) {
+                      case "SELL_ALL" -> {
+                          if (ss.items.isEmpty()) {
+                              player.sendMessage(Component.text("There is no loot to sell!", NamedTextColor.RED));
+                              return;
+                          }
+                          double totalEarned = sellAllLootToEconomy(player, ss);
+                          ss.items.clear();
+                          saveAll();
+                          player.playSound(player.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1f, 1.3f);
+                          player.sendMessage(Component.text("Sold all spawner loot for ", NamedTextColor.GREEN)
+                                  .append(Component.text("$" + String.format("%,.2f", totalEarned), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                  .append(Component.text("!", NamedTextColor.GREEN)));
+                          renderSpawnerInventory(event.getInventory(), ss, 0);
+                          session.page = 0;
+                      }
+                      case "DROP_PAGE" -> {
+                          int start = session.page * PAGE_SLOTS;
+                          if (start >= ss.items.size()) {
+                              player.sendMessage(Component.text("This page has no loot to drop!", NamedTextColor.RED));
+                              return;
+                          }
+                          int end = Math.min(start + PAGE_SLOTS, ss.items.size());
+                          Location dropLoc = player.getLocation().add(0, 0.5, 0);
+                          for (int i = end - 1; i >= start; i--) {
+                              ItemStack item = ss.items.remove(i);
+                              player.getWorld().dropItemNaturally(dropLoc, item);
+                          }
+                          saveAll();
+                          player.playSound(player.getLocation(), Sound.BLOCK_DISPENSER_DISPENSE, 1f, 1.1f);
+                          renderSpawnerInventory(event.getInventory(), ss, session.page);
+                      }
+                      case "NEXT_PAGE" -> {
+                          if (session.page < MAX_PAGES - 1) {
+                              session.page++;
+                              renderSpawnerInventory(event.getInventory(), ss, session.page);
+                          }
+                      }
+                      case "PREV_PAGE" -> {
+                          if (session.page > 0) {
+                              session.page--;
+                              renderSpawnerInventory(event.getInventory(), ss, session.page);
+                          }
+                      }
+                  }
+              }
+
+              @EventHandler
+              public void onInventoryClose(InventoryCloseEvent event) {
+                  openMenus.remove(event.getPlayer().getUniqueId());
+              }
+
+              // ==================== DONUTECONOMY SELL INTEGRATION ====================
+              private double sellAllLootToEconomy(Player player, StackedSpawner ss) {
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  double total = 0.0;
+
+                  if (eco != null && eco.isEnabled()) {
+                      try {
+                          Method getPrices = eco.getClass().getMethod("getPrices");
+                          Object priceManager = getPrices.invoke(eco);
+                          Method sellUnit = priceManager.getClass().getMethod("sellUnit", ItemStack.class);
+
+                          for (ItemStack item : ss.items) {
+                              if (item == null || item.getType().isAir()) continue;
+                              Object unitObj = sellUnit.invoke(priceManager, item);
+                              double unit = (unitObj instanceof Double d && d > 0) ? d : getFallbackPrice(item.getType());
+                              total += unit * item.getAmount();
+                          }
+
+                          long payout = Math.max(1L, Math.round(total));
+                          Method deposit = eco.getClass().getMethod("deposit", UUID.class, long.class);
+                          deposit.invoke(eco, player.getUniqueId(), payout);
+                          return payout;
+                      } catch (Exception ignored) {}
+                  }
+
+                  for (ItemStack item : ss.items) {
+                      if (item != null && !item.getType().isAir()) {
+                          total += getFallbackPrice(item.getType()) * item.getAmount();
+                      }
+                  }
+                  return total;
+              }
+
+              private double getFallbackPrice(Material mat) {
+                  return switch (mat) {
+                      case BONE, ARROW, ROTTEN_FLESH, STRING -> 2.0;
+                      case GUNPOWDER, SPIDER_EYE, SLIME_BALL, MAGMA_CREAM -> 5.0;
+                      case ENDER_PEARL, BLAZE_ROD, GOLD_NUGGET -> 15.0;
+                      case IRON_INGOT, GOLD_INGOT, GHAST_TEAR -> 25.0;
+                      case SHULKER_SHELL, WITHER_SKELETON_SKULL -> 250.0;
+                      default -> 1.0;
+                  };
+              }
+
+              // ==================== /GIVESPAWNER ADMIN COMMAND ====================
+              @Override
+              public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+                  if (!sender.hasPermission("strudsspawners.admin")) {
+                      sender.sendMessage(Component.text("No permission.", NamedTextColor.RED));
+                      return true;
+                  }
+                  if (args.length < 2) {
+                      sender.sendMessage(Component.text("Usage: /givespawner <player> <mob> [amount]", NamedTextColor.YELLOW));
+                      return true;
+                  }
+                  Player target = Bukkit.getPlayerExact(args[0]);
+                  if (target == null) {
+                      sender.sendMessage(Component.text("Player not online.", NamedTextColor.RED));
+                      return true;
+                  }
+                  EntityType type;
+                  try {
+                      type = EntityType.valueOf(args[1].toUpperCase(Locale.ROOT));
+                  } catch (IllegalArgumentException e) {
+                      sender.sendMessage(Component.text("Unknown mob type: " + args[1], NamedTextColor.RED));
+                      return true;
+                  }
+                  int amount = 1;
+                  if (args.length >= 3) {
+                      try {
+                          amount = Math.max(1, Integer.parseInt(args[2]));
+                      } catch (NumberFormatException ignored) {}
+                  }
+
+                  int remaining = amount;
+                  while (remaining > 0) {
+                      int stack = Math.min(64, remaining);
+                      remaining -= stack;
+                      target.getInventory().addItem(createSpawnerItem(type, stack));
+                  }
+                  sender.sendMessage(Component.text("Gave " + amount + "x " + formatMobName(type) + " Spawner to " + target.getName() + ".", NamedTextColor.GREEN));
+                  return true;
+              }
+
+              @Override
+              public List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
+                  List<String> out = new ArrayList<>();
+                  if (args.length == 1) {
+                      for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
+                  } else if (args.length == 2) {
+                      for (String mob : List.of("SKELETON", "ZOMBIE", "CREEPER", "SPIDER", "ENDERMAN", "BLAZE", "IRON_GOLEM", "COW", "PIG", "SHEEP", "ZOMBIFIED_PIGLIN", "WITCH", "SLIME", "MAGMA_CUBE", "WITHER_SKELETON")) {
+                          if (mob.startsWith(args[1].toUpperCase(Locale.ROOT))) out.add(mob);
+                      }
+                  }
+                  return out;
+              }
+
+              // ==================== HELPERS & PERSISTENCE ====================
+              private ItemStack createSpawnerItem(EntityType type, int amount) {
+                  ItemStack item = new ItemStack(Material.SPAWNER, amount);
+                  ItemMeta meta = item.getItemMeta();
+                  if (meta != null) {
+                      meta.displayName(Component.text(formatMobName(type) + " Spawner", NamedTextColor.GOLD, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                      meta.lore(List.of(
+                              Component.text("Shift + Right-Click to stack with matching spawners", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                              Component.text("Mine with Silk Touch to pick back up", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)
+                      ));
+                      meta.getPersistentDataContainer().set(spawnerTypeKey, PersistentDataType.STRING, type.name());
+                      if (meta instanceof BlockStateMeta bsm && bsm.getBlockState() instanceof CreatureSpawner cs) {
+                          cs.setSpawnedType(type);
+                          bsm.setBlockState(cs);
+                      }
+                      item.setItemMeta(meta);
+                  }
+                  return item;
+              }
+
+              private EntityType getSpawnerItemType(ItemStack item) {
+                  if (item != null && item.hasItemMeta()) {
+                      ItemMeta meta = item.getItemMeta();
+                      String raw = meta.getPersistentDataContainer().get(spawnerTypeKey, PersistentDataType.STRING);
+                      if (raw != null) {
+                          try { return EntityType.valueOf(raw); } catch (IllegalArgumentException ignored) {}
+                      }
+                      if (meta instanceof BlockStateMeta bsm && bsm.getBlockState() instanceof CreatureSpawner cs && cs.getSpawnedType() != null) {
+                          return cs.getSpawnedType();
+                      }
+                  }
+                  return EntityType.PIG;
+              }
+
+              private StackedSpawner getOrRegisterSpawner(Block block) {
+                  String key = locKey(block.getLocation());
+                  StackedSpawner existing = spawners.get(key);
+                  if (existing != null) return existing;
+
+                  EntityType type = EntityType.PIG;
+                  if (block.getState() instanceof CreatureSpawner cs && cs.getSpawnedType() != null) {
+                      type = cs.getSpawnedType();
+                  }
+                  StackedSpawner created = new StackedSpawner(block.getLocation(), type, 1);
+                  spawners.put(key, created);
+                  saveAll();
+                  return created;
+              }
+
+              private Material getHeadForMob(EntityType type) {
+                  return switch (type) {
+                      case SKELETON -> Material.SKELETON_SKULL;
+                      case WITHER_SKELETON -> Material.WITHER_SKELETON_SKULL;
+                      case ZOMBIE, HUSK, DROWNED -> Material.ZOMBIE_HEAD;
+                      case CREEPER -> Material.CREEPER_HEAD;
+                      case PIGLIN, ZOMBIFIED_PIGLIN -> Material.PIGLIN_HEAD;
+                      case ENDER_DRAGON -> Material.DRAGON_HEAD;
+                      default -> Material.SPAWNER;
+                  };
+              }
+
+              private ItemStack createGuiButton(Material mat, Component name, List<Component> lore, String action) {
+                  ItemStack item = new ItemStack(mat);
+                  ItemMeta meta = item.getItemMeta();
+                  if (meta != null) {
+                      meta.displayName(name.decoration(TextDecoration.ITALIC, false));
+                      List<Component> clean = new ArrayList<>();
+                      for (Component line : lore) clean.add(line.decoration(TextDecoration.ITALIC, false));
+                      meta.lore(clean);
+                      meta.getPersistentDataContainer().set(guiActionKey, PersistentDataType.STRING, action);
+                      item.setItemMeta(meta);
+                  }
+                  return item;
+              }
+
+              private String formatMobName(EntityType type) {
+                  String[] parts = type.name().toLowerCase(Locale.ROOT).split("_");
+                  StringBuilder sb = new StringBuilder();
+                  for (String p : parts) {
+                      if (!p.isEmpty()) sb.append(Character.toUpperCase(p.charAt(0))).append(p.substring(1)).append(" ");
+                  }
+                  return sb.toString().trim();
+              }
+
+              private String locKey(Location loc) {
+                  return loc.getWorld().getName() + ":" + loc.getBlockX() + ":" + loc.getBlockY() + ":" + loc.getBlockZ();
+              }
+
+              private void loadAll() {
+                  spawners.clear();
+                  if (!dataFile.exists()) {
+                      getDataFolder().mkdirs();
+                      try { dataFile.createNewFile(); } catch (IOException ignored) {}
+                  }
+                  dataConfig = YamlConfiguration.loadConfiguration(dataFile);
+                  for (String key : dataConfig.getKeys(false)) {
+                      ConfigurationSection sec = dataConfig.getConfigurationSection(key);
+                      if (sec == null) continue;
+                      try {
+                          String world = sec.getString("world", "world");
+                          int x = sec.getInt("x");
+                          int y = sec.getInt("y");
+                          int z = sec.getInt("z");
+                          EntityType type = EntityType.valueOf(sec.getString("type", "SKELETON"));
+                          int count = sec.getInt("count", 1);
+
+                          StackedSpawner ss = new StackedSpawner(world, x, y, z, type, count);
+                          List<?> rawList = sec.getList("items");
+                          if (rawList != null) {
+                              for (Object obj : rawList) {
+                                  if (obj instanceof ItemStack is) ss.items.add(is);
+                              }
+                          }
+                          spawners.put(key, ss);
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void saveAll() {
+                  dataConfig = new YamlConfiguration();
+                  for (Map.Entry<String, StackedSpawner> entry : spawners.entrySet()) {
+                      String k = entry.getKey();
+                      StackedSpawner ss = entry.getValue();
+                      dataConfig.set(k + ".world", ss.worldName);
+                      dataConfig.set(k + ".x", ss.x);
+                      dataConfig.set(k + ".y", ss.y);
+                      dataConfig.set(k + ".z", ss.z);
+                      dataConfig.set(k + ".type", ss.mobType.name());
+                      dataConfig.set(k + ".count", ss.count);
+                      dataConfig.set(k + ".items", ss.items);
+                  }
+                  try { dataConfig.save(dataFile); } catch (IOException e) { getLogger().severe("Failed saving spawners.yml: " + e.getMessage()); }
+              }
+
+              private static class OpenSession {
+                  final String spawnerKey;
+                  int page;
+
+                  OpenSession(String spawnerKey, int page) {
+                      this.spawnerKey = spawnerKey;
+                      this.page = page;
+                  }
+              }
+
+              private static class StackedSpawner {
+                  final String worldName;
+                  final int x, y, z;
+                  final EntityType mobType;
+                  int count;
+                  double fractionalProgress = 0.0;
+                  final List<ItemStack> items = new ArrayList<>();
+
+                  StackedSpawner(Location loc, EntityType mobType, int count) {
+                      this(loc.getWorld().getName(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), mobType, count);
+                  }
+
+                  StackedSpawner(String worldName, int x, int y, int z, EntityType mobType, int count) {
+                      this.worldName = worldName;
+                      this.x = x;
+                      this.y = y;
+                      this.z = z;
+                      this.mobType = mobType;
+                      this.count = count;
+                  }
+
+                  Location toLocation() {
+                      World w = Bukkit.getWorld(worldName);
+                      return (w != null) ? new Location(w, x, y, z) : null;
+                  }
+
+                  int maxStacks() {
+                      return PAGE_SLOTS * MAX_PAGES;
+                  }
+
+                  boolean isCompletelyFull() {
+                      if (items.size() < maxStacks()) return false;
+                      for (ItemStack is : items) {
+                          if (is.getAmount() < is.getMaxStackSize()) return false;
+                      }
+                      return true;
+                  }
+
+                  int getFilledPercent() {
+                      int maxItems = maxStacks() * 64;
+                      int current = 0;
+                      for (ItemStack is : items) current += is.getAmount();
+                      return Math.min(100, (int) Math.round((current * 100.0) / maxItems));
+                  }
+
+                  void addItem(ItemStack incoming) {
+                      int left = incoming.getAmount();
+                      int maxStack = incoming.getMaxStackSize();
+
+                      for (ItemStack existing : items) {
+                          if (existing.isSimilar(incoming) && existing.getAmount() < maxStack) {
+                              int space = maxStack - existing.getAmount();
+                              int move = Math.min(space, left);
+                              existing.setAmount(existing.getAmount() + move);
+                              left -= move;
+                              if (left <= 0) return;
+                          }
+                      }
+
+                      while (left > 0 && items.size() < maxStacks()) {
+                          int stackAmt = Math.min(maxStack, left);
+                          ItemStack stack = incoming.clone();
+                          stack.setAmount(stackAmt);
+                          items.add(stack);
+                          left -= stackAmt;
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Compile JAR
+        run: mvn clean package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudsSpawners-1.0.0
+          path: target/StrudsSpawners-1.0.0.jar
