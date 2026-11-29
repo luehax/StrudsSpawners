@@ -19,10 +19,10 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsSpawners
-          version: 1.0.0
+          version: 1.1.0
           main: com.strudsen.spawners.StrudsSpawners
           api-version: '1.21'
-          description: Virtual DonutSMP-style stackable spawners with Silk Touch mining and doubled drop rates
+          description: Virtual DonutSMP-style stackable spawners with dynamic stack-scaled storage, Silk Touch mining, and 2x drop rates
           softdepend: [DonutEconomy, StrudSMPCore]
           commands:
             givespawner:
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsSpawners</artifactId>
-              <version>1.0.0</version>
+              <version>1.1.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -81,7 +81,6 @@ jobs:
           import net.kyori.adventure.text.Component;
           import net.kyori.adventure.text.format.NamedTextColor;
           import net.kyori.adventure.text.format.TextDecoration;
-          import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
           import org.bukkit.Bukkit;
           import org.bukkit.Location;
           import org.bukkit.Material;
@@ -116,7 +115,6 @@ jobs:
           import org.bukkit.inventory.ItemStack;
           import org.bukkit.inventory.meta.BlockStateMeta;
           import org.bukkit.inventory.meta.ItemMeta;
-          import org.bukkit.persistence.PersistentDataContainer;
           import org.bukkit.persistence.PersistentDataType;
           import org.bukkit.plugin.Plugin;
           import org.bukkit.plugin.java.JavaPlugin;
@@ -131,7 +129,8 @@ jobs:
           public class StrudsSpawners extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
 
               private static final int PAGE_SLOTS = 45;
-              private static final int MAX_PAGES = 5; // 225 item stacks max capacity per spawner stack
+              private static final int BASE_PAGES = 3;        // 1 spawner = 3 pages (135 stacks)
+              private static final int HARD_MAX_PAGES = 100;  // Up to 100 pages (4,500 stacks / 288,000 items)
 
               private File dataFile;
               private YamlConfiguration dataConfig;
@@ -155,13 +154,10 @@ jobs:
                   }
                   getServer().getPluginManager().registerEvents(this, this);
 
-                  // Generate virtual loot every 5 seconds (100 ticks) with doubled diminishing-returns rate
                   Bukkit.getScheduler().runTaskTimer(this, this::tickLootGeneration, 100L, 100L);
-
-                  // Auto-save every 2 minutes
                   Bukkit.getScheduler().runTaskTimer(this, this::saveAll, 2400L, 2400L);
 
-                  getLogger().info("StrudsSpawners enabled! Virtual loot, Silk Touch mining & 2x drop rates active.");
+                  getLogger().info("StrudsSpawners v1.1.0 enabled! Dynamic stack-scaled storage active.");
               }
 
               @Override
@@ -172,7 +168,6 @@ jobs:
               // ==================== VANILLA MOB SPAWN BLOCK ====================
               @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
               public void onSpawnerSpawn(SpawnerSpawnEvent event) {
-                  // Disable vanilla mob spawning from spawners completely
                   event.setCancelled(true);
               }
 
@@ -192,10 +187,8 @@ jobs:
                   Player player = event.getPlayer();
                   int countToPlace = 1;
 
-                  // If sneaking while placing a new spawner, place the entire stack in hand at once
                   if (player.isSneaking() && item.getAmount() > 1) {
                       countToPlace = item.getAmount();
-                      int finalCount = countToPlace;
                       Bukkit.getScheduler().runTask(this, () -> {
                           if (event.getHand() == EquipmentSlot.HAND) {
                               player.getInventory().setItemInMainHand(null);
@@ -212,7 +205,7 @@ jobs:
 
                   player.sendMessage(Component.text("Placed ", NamedTextColor.GREEN)
                           .append(Component.text(countToPlace + "x " + formatMobName(mobType) + " Spawner", NamedTextColor.GOLD, TextDecoration.BOLD))
-                          .append(Component.text(".", NamedTextColor.GREEN)));
+                          .append(Component.text(" (Storage: " + ss.getMaxPages() + " pages / " + ss.maxStacks() + " stacks).", NamedTextColor.GRAY)));
               }
 
               @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -228,7 +221,6 @@ jobs:
                   StackedSpawner ss = getOrRegisterSpawner(block);
                   ItemStack hand = player.getInventory().getItemInMainHand();
 
-                  // Shift + Right-Click with spawners in hand -> auto-stack entire hand into this spawner
                   if (player.isSneaking() && hand.getType() == Material.SPAWNER) {
                       EntityType handType = getSpawnerItemType(hand);
                       if (handType != ss.mobType) {
@@ -246,11 +238,11 @@ jobs:
 
                       player.playSound(block.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1f, 1.3f);
                       player.sendMessage(Component.text("Stacked +" + added + " spawners! Total: ", NamedTextColor.GREEN)
-                              .append(Component.text(ss.count + " " + formatMobName(ss.mobType) + " Spawners", NamedTextColor.GOLD, TextDecoration.BOLD)));
+                              .append(Component.text(ss.count + " " + formatMobName(ss.mobType) + " Spawners", NamedTextColor.GOLD, TextDecoration.BOLD))
+                              .append(Component.text(" (Storage: " + ss.getMaxPages() + " pages)", NamedTextColor.AQUA)));
                       return;
                   }
 
-                  // Regular Right-Click -> open virtual loot GUI
                   openSpawnerGUI(player, ss, 0);
               }
 
@@ -278,19 +270,22 @@ jobs:
                   StackedSpawner ss = getOrRegisterSpawner(block);
                   EntityType type = ss.mobType;
 
-                  // Drop 1 spawner per mine (or whole stack if sneaking)
                   int dropAmount = player.isSneaking() ? ss.count : 1;
                   ss.count -= dropAmount;
 
                   if (ss.count > 0) {
-                      // Keep the spawner block intact with remaining stack count
                       event.setCancelled(true);
+                      // Drop any overflow stacks if reduced stack capacity is now smaller than stored items
+                      int allowedStacks = ss.maxStacks();
+                      while (ss.items.size() > allowedStacks) {
+                          ItemStack overflow = ss.items.remove(ss.items.size() - 1);
+                          block.getWorld().dropItemNaturally(block.getLocation().add(0.5, 0.5, 0.5), overflow);
+                      }
                       saveAll();
                       player.sendMessage(Component.text("Mined " + dropAmount + "x " + formatMobName(type) + " Spawner! (", NamedTextColor.GREEN)
                               .append(Component.text(ss.count + " remaining in stack", NamedTextColor.YELLOW))
                               .append(Component.text(")", NamedTextColor.GREEN)));
                   } else {
-                      // Drop any remaining virtual loot on the ground and remove spawner
                       for (ItemStack loot : ss.items) {
                           if (loot != null && !loot.getType().isAir()) {
                               block.getWorld().dropItemNaturally(block.getLocation().add(0.5, 0.5, 0.5), loot.clone());
@@ -301,7 +296,6 @@ jobs:
                       player.sendMessage(Component.text("Mined " + dropAmount + "x " + formatMobName(type) + " Spawner!", NamedTextColor.GREEN));
                   }
 
-                  // Drop the physical spawner items in stacks of up to 64
                   int remaining = dropAmount;
                   while (remaining > 0) {
                       int stackSize = Math.min(64, remaining);
@@ -330,11 +324,9 @@ jobs:
                       if (loc == null || !loc.getChunk().isLoaded()) continue;
                       if (ss.isCompletelyFull()) continue;
 
-                      // Diminishing returns formula from reference screenshot, DOUBLED:
-                      // Small stacks: ~4.6 items/min per spawner; 1000-stack: ~1.8 items/min per spawner
                       double ratePerMinPerSpawner = 4.6 / (1.0 + Math.pow(ss.count / 650.0, 0.75));
                       double itemsPerMinute = ss.count * ratePerMinPerSpawner;
-                      double expectedItemsThisTick = itemsPerMinute / 12.0; // 12 five-second ticks per minute
+                      double expectedItemsThisTick = itemsPerMinute / 12.0;
 
                       ss.fractionalProgress += expectedItemsThisTick;
                       int wholeCycles = (int) ss.fractionalProgress;
@@ -344,7 +336,6 @@ jobs:
                       generateDropsForMob(ss, wholeCycles);
                   }
 
-                  // Refresh open GUIs live
                   for (Map.Entry<UUID, OpenSession> entry : new HashMap<>(openMenus).entrySet()) {
                       Player p = Bukkit.getPlayer(entry.getKey());
                       if (p == null || !p.isOnline()) {
@@ -361,7 +352,6 @@ jobs:
 
               private void generateDropsForMob(StackedSpawner ss, int cycles) {
                   ThreadLocalRandom rand = ThreadLocalRandom.current();
-                  // Cap single-tick loop iterations while scaling quantities cleanly
                   int loops = Math.min(cycles, 50);
                   int multiplier = Math.max(1, cycles / loops);
 
@@ -433,9 +423,10 @@ jobs:
                   }
               }
 
-              // ==================== SPAWNER GUI (MATCHING SCREENSHOTS 1-3) ====================
+              // ==================== SPAWNER GUI WITH STACK-SCALED PAGINATION ====================
               public void openSpawnerGUI(Player player, StackedSpawner ss, int page) {
-                  int safePage = Math.max(0, Math.min(page, MAX_PAGES - 1));
+                  int maxPages = ss.getMaxPages();
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
                   String title = ss.count + " " + ss.mobType.name().replace('_', ' ') + " SPAWNER";
                   Inventory inv = Bukkit.createInventory(null, 54, Component.text(title));
 
@@ -445,8 +436,10 @@ jobs:
               }
 
               private void renderSpawnerInventory(Inventory inv, StackedSpawner ss, int page) {
-                  // Slots 0..44: Virtual loot items for this page
-                  int startIdx = page * PAGE_SLOTS;
+                  int maxPages = ss.getMaxPages();
+                  int safePage = Math.max(0, Math.min(page, maxPages - 1));
+
+                  int startIdx = safePage * PAGE_SLOTS;
                   for (int slot = 0; slot < PAGE_SLOTS; slot++) {
                       int itemIdx = startIdx + slot;
                       if (itemIdx < ss.items.size()) {
@@ -456,31 +449,30 @@ jobs:
                       }
                   }
 
-                  // Clear bottom toolbar slots
                   for (int slot = 45; slot < 54; slot++) {
                       inv.setItem(slot, null);
                   }
 
-                  // Slot 48: Gold Ingot -> Sell All Loot
                   inv.setItem(48, createGuiButton(
                           Material.GOLD_INGOT,
                           Component.text("Sell All", NamedTextColor.GOLD, TextDecoration.BOLD),
-                          List.of(Component.text("Click to sell all loot", NamedTextColor.GRAY)),
+                          List.of(Component.text("Click to sell all " + ss.items.size() + " stored stacks", NamedTextColor.GRAY)),
                           "SELL_ALL"
                   ));
 
-                  // Slot 49: Mob Head -> Spawner Count & Percentage Filled (exact layout from Screenshot 2)
                   int percent = ss.getFilledPercent();
                   Material headMat = getHeadForMob(ss.mobType);
                   String prettyMob = ss.mobType.name().replace('_', ' ');
                   inv.setItem(49, createGuiButton(
                           headMat,
                           Component.text(ss.count + " " + prettyMob + " Spawner", NamedTextColor.GREEN),
-                          List.of(Component.text("(" + percent + "% filled)", NamedTextColor.GREEN)),
+                          List.of(
+                                  Component.text("(" + percent + "% filled)", NamedTextColor.GREEN),
+                                  Component.text("Page " + (safePage + 1) + " / " + maxPages + " (" + ss.items.size() + "/" + ss.maxStacks() + " stacks)", NamedTextColor.GRAY)
+                          ),
                           "INFO"
                   ));
 
-                  // Slot 50: Dropper -> Drop Loot (exact layout from Screenshot 3)
                   inv.setItem(50, createGuiButton(
                           Material.DROPPER,
                           Component.text("Drop Loot", NamedTextColor.WHITE),
@@ -488,23 +480,20 @@ jobs:
                           "DROP_PAGE"
                   ));
 
-                  // Slot 45: Previous Page arrow if on page > 0
-                  if (page > 0) {
+                  if (safePage > 0) {
                       inv.setItem(45, createGuiButton(
                               Material.ARROW,
                               Component.text("Previous Page", NamedTextColor.YELLOW),
-                              List.of(Component.text("Page " + page + " / " + MAX_PAGES, NamedTextColor.GRAY)),
+                              List.of(Component.text("Page " + safePage + " / " + maxPages, NamedTextColor.GRAY)),
                               "PREV_PAGE"
                       ));
                   }
 
-                  // Slot 53: Next Page arrow appears when current page is full (45 stacks) or more pages exist
-                  boolean pageFull = ss.items.size() >= (page + 1) * PAGE_SLOTS;
-                  if (page < MAX_PAGES - 1 && pageFull) {
+                  if (safePage < maxPages - 1) {
                       inv.setItem(53, createGuiButton(
                               Material.ARROW,
-                              Component.text("Next", NamedTextColor.GREEN),
-                              List.of(Component.text("Go to page " + (page + 2), NamedTextColor.GRAY)),
+                              Component.text("Next Page", NamedTextColor.GREEN),
+                              List.of(Component.text("Go to page " + (safePage + 2) + " / " + maxPages, NamedTextColor.GRAY)),
                               "NEXT_PAGE"
                       ));
                   }
@@ -522,7 +511,6 @@ jobs:
                       return;
                   }
 
-                  // Prevent shift-clicking items FROM player inventory INTO the spawner storage
                   if (event.getClickedInventory() != null && event.getClickedInventory().equals(player.getInventory())) {
                       if (event.isShiftClick()) {
                           event.setCancelled(true);
@@ -533,7 +521,6 @@ jobs:
                   event.setCancelled(true);
                   int slot = event.getSlot();
 
-                  // Clicking an item in slots 0..44 lets the player withdraw that loot stack
                   if (slot >= 0 && slot < PAGE_SLOTS) {
                       int idx = session.page * PAGE_SLOTS + slot;
                       if (idx < ss.items.size()) {
@@ -553,6 +540,8 @@ jobs:
                   String action = clicked.getItemMeta().getPersistentDataContainer().get(guiActionKey, PersistentDataType.STRING);
                   if (action == null) return;
 
+                  int maxPages = ss.getMaxPages();
+
                   switch (action) {
                       case "SELL_ALL" -> {
                           if (ss.items.isEmpty()) {
@@ -566,8 +555,8 @@ jobs:
                           player.sendMessage(Component.text("Sold all spawner loot for ", NamedTextColor.GREEN)
                                   .append(Component.text("$" + String.format("%,.2f", totalEarned), NamedTextColor.GOLD, TextDecoration.BOLD))
                                   .append(Component.text("!", NamedTextColor.GREEN)));
-                          renderSpawnerInventory(event.getInventory(), ss, 0);
                           session.page = 0;
+                          renderSpawnerInventory(event.getInventory(), ss, 0);
                       }
                       case "DROP_PAGE" -> {
                           int start = session.page * PAGE_SLOTS;
@@ -586,7 +575,7 @@ jobs:
                           renderSpawnerInventory(event.getInventory(), ss, session.page);
                       }
                       case "NEXT_PAGE" -> {
-                          if (session.page < MAX_PAGES - 1) {
+                          if (session.page < maxPages - 1) {
                               session.page++;
                               renderSpawnerInventory(event.getInventory(), ss, session.page);
                           }
@@ -872,8 +861,14 @@ jobs:
                       return (w != null) ? new Location(w, x, y, z) : null;
                   }
 
+                  int getMaxPages() {
+                      // Starts at 3 pages (135 stacks) for 1 spawner, +1 full page (45 stacks) per 10 spawners stacked
+                      int bonusPages = Math.max(0, count - 1) / 10;
+                      return Math.min(HARD_MAX_PAGES, BASE_PAGES + bonusPages);
+                  }
+
                   int maxStacks() {
-                      return PAGE_SLOTS * MAX_PAGES;
+                      return PAGE_SLOTS * getMaxPages();
                   }
 
                   boolean isCompletelyFull() {
@@ -885,8 +880,8 @@ jobs:
                   }
 
                   int getFilledPercent() {
-                      int maxItems = maxStacks() * 64;
-                      int current = 0;
+                      long maxItems = (long) maxStacks() * 64L;
+                      long current = 0L;
                       for (ItemStack is : items) current += is.getAmount();
                       return Math.min(100, (int) Math.round((current * 100.0) / maxItems));
                   }
@@ -923,5 +918,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsSpawners-1.0.0
-          path: target/StrudsSpawners-1.0.0.jar
+          name: StrudsSpawners-1.1.0
+          path: target/StrudsSpawners-1.1.0.jar
