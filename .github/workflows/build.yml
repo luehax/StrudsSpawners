@@ -819,3 +819,233 @@ jobs:
                   try {
                       EntityType.valueOf(raw);
                       return true;
+} catch (IllegalArgumentException e) {
+                      return false;
+                  }
+              }
+
+              private EntityType getSpawnerItemType(ItemStack item) {
+                  if (item == null || !item.hasItemMeta()) return null;
+                  String raw = item.getItemMeta().getPersistentDataContainer().get(spawnerTypeKey, PersistentDataType.STRING);
+                  if (raw == null || raw.isBlank()) return null;
+                  try {
+                      return EntityType.valueOf(raw);
+                  } catch (IllegalArgumentException e) {
+                      return null;
+                  }
+              }
+
+              private ItemStack createSpawnerItem(EntityType type, int amount) {
+                  ItemStack item = new ItemStack(Material.SPAWNER, amount);
+                  ItemMeta meta = item.getItemMeta();
+                  if (meta != null) {
+                      meta.displayName(Component.text(formatMobName(type) + " Spawner", NamedTextColor.GOLD, TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false));
+                      meta.lore(List.of(
+                              Component.text("Shift + Right-Click to stack with matching spawners", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false),
+                              Component.text("Mine with Silk Touch to pick back up", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false)
+                      ));
+                      meta.getPersistentDataContainer().set(spawnerTypeKey, PersistentDataType.STRING, type.name());
+                      if (meta instanceof BlockStateMeta bsm && bsm.getBlockState() instanceof CreatureSpawner cs) {
+                          cs.setSpawnedType(type);
+                          bsm.setBlockState(cs);
+                      }
+                      item.setItemMeta(meta);
+                  }
+                  return item;
+              }
+
+              private ItemStack createGuiButton(Material mat, Component name, List<Component> lore, String action) {
+                  ItemStack item = new ItemStack(mat);
+                  ItemMeta meta = item.getItemMeta();
+                  if (meta != null) {
+                      meta.displayName(name.decoration(TextDecoration.ITALIC, false));
+                      if (!lore.isEmpty()) {
+                          List<Component> clean = new ArrayList<>();
+                          for (Component c : lore) clean.add(c.decoration(TextDecoration.ITALIC, false));
+                          meta.lore(clean);
+                      }
+                      meta.getPersistentDataContainer().set(guiActionKey, PersistentDataType.STRING, action);
+                      meta.getPersistentDataContainer().set(guiButtonKey, PersistentDataType.BYTE, (byte) 1);
+                      item.setItemMeta(meta);
+                  }
+                  return item;
+              }
+
+              private StackedSpawner getOrRegisterSpawner(Block block) {
+                  String key = locKey(block.getLocation());
+                  StackedSpawner existing = spawners.get(key);
+                  if (existing != null) return existing;
+                  EntityType type = EntityType.PIG;
+                  if (block.getState() instanceof CreatureSpawner cs && cs.getSpawnedType() != null) {
+                      type = cs.getSpawnedType();
+                  }
+                  StackedSpawner created = new StackedSpawner(block.getLocation(), type, 1);
+                  spawners.put(key, created);
+                  return created;
+              }
+
+              private String locKey(Location loc) {
+                  return loc.getWorld().getName() + ":" + loc.getBlockX() + ":" + loc.getBlockY() + ":" + loc.getBlockZ();
+              }
+
+              private String formatMobName(EntityType type) {
+                  String[] parts = type.name().toLowerCase(Locale.ROOT).split("_");
+                  StringBuilder sb = new StringBuilder();
+                  for (String p : parts) {
+                      if (!p.isEmpty()) sb.append(Character.toUpperCase(p.charAt(0))).append(p.substring(1)).append(" ");
+                  }
+                  return sb.toString().trim();
+              }
+
+              private Material getHeadForMob(EntityType type) {
+                  return switch (type) {
+                      case SKELETON -> Material.SKELETON_SKULL;
+                      case WITHER_SKELETON -> Material.WITHER_SKELETON_SKULL;
+                      case ZOMBIE, HUSK, DROWNED -> Material.ZOMBIE_HEAD;
+                      case CREEPER -> Material.CREEPER_HEAD;
+                      case PIGLIN, ZOMBIFIED_PIGLIN -> Material.PIGLIN_HEAD;
+                      default -> Material.SPAWNER;
+                  };
+              }
+
+              private void loadAll() {
+                  spawners.clear();
+                  if (!dataFile.exists()) {
+                      getDataFolder().mkdirs();
+                      try { dataFile.createNewFile(); } catch (IOException ignored) {}
+                  }
+                  dataConfig = YamlConfiguration.loadConfiguration(dataFile);
+                  for (String key : dataConfig.getKeys(false)) {
+                      ConfigurationSection sec = dataConfig.getConfigurationSection(key);
+                      if (sec == null) continue;
+                      String world = sec.getString("world");
+                      int x = sec.getInt("x");
+                      int y = sec.getInt("y");
+                      int z = sec.getInt("z");
+                      int count = Math.max(1, sec.getInt("count", 1));
+                      EntityType type;
+                      try {
+                          type = EntityType.valueOf(sec.getString("mob", "PIG"));
+                      } catch (IllegalArgumentException e) {
+                          type = EntityType.PIG;
+                      }
+                      StackedSpawner ss = new StackedSpawner(world, x, y, z, type, count);
+                      List<?> rawList = sec.getList("items");
+                      if (rawList != null) {
+                          for (Object o : rawList) {
+                              if (o instanceof ItemStack is && !is.getType().isAir() && is.getType() != Material.SPAWNER) {
+                                  ss.items.add(is);
+                              }
+                          }
+                      }
+                      spawners.put(key, ss);
+                  }
+              }
+
+              private void saveAll() {
+                  dataConfig = new YamlConfiguration();
+                  for (Map.Entry<String, StackedSpawner> entry : spawners.entrySet()) {
+                      String key = entry.getKey();
+                      StackedSpawner ss = entry.getValue();
+                      dataConfig.set(key + ".world", ss.worldName);
+                      dataConfig.set(key + ".x", ss.x);
+                      dataConfig.set(key + ".y", ss.y);
+                      dataConfig.set(key + ".z", ss.z);
+                      dataConfig.set(key + ".mob", ss.mobType.name());
+                      dataConfig.set(key + ".count", ss.count);
+                      dataConfig.set(key + ".items", ss.items);
+                  }
+                  try {
+                      dataConfig.save(dataFile);
+                  } catch (IOException e) {
+                      getLogger().severe("Failed saving spawners.yml: " + e.getMessage());
+                  }
+              }
+
+              private static class OpenSession {
+                  final String spawnerKey;
+                  int page;
+                  OpenSession(String spawnerKey, int page) {
+                      this.spawnerKey = spawnerKey;
+                      this.page = page;
+                  }
+              }
+
+              private static class StackedSpawner {
+                  final String worldName;
+                  final int x, y, z;
+                  final EntityType mobType;
+                  int count;
+                  double fractionalProgress = 0.0;
+                  final List<ItemStack> items = new ArrayList<>();
+
+                  StackedSpawner(Location loc, EntityType mobType, int count) {
+                      this(loc.getWorld().getName(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), mobType, count);
+                  }
+
+                  StackedSpawner(String worldName, int x, int y, int z, EntityType mobType, int count) {
+                      this.worldName = worldName;
+                      this.x = x;
+                      this.y = y;
+                      this.z = z;
+                      this.mobType = mobType;
+                      this.count = count;
+                  }
+
+                  Location toLocation() {
+                      World w = Bukkit.getWorld(worldName);
+                      return w == null ? null : new Location(w, x, y, z);
+                  }
+
+                  int getMaxPages() {
+                      return Math.min(HARD_MAX_PAGES, BASE_PAGES + (count - 1) / 5);
+                  }
+
+                  int maxStacks() {
+                      return getMaxPages() * PAGE_SLOTS;
+                  }
+
+                  boolean isCompletelyFull() {
+                      if (items.size() < maxStacks()) return false;
+                      ItemStack last = items.get(items.size() - 1);
+                      return last.getAmount() >= last.getMaxStackSize();
+                  }
+
+                  int getFilledPercent() {
+                      return (int) Math.min(100, Math.round((items.size() * 100.0) / Math.max(1, maxStacks())));
+                  }
+
+                  void addItem(ItemStack toAdd) {
+                      if (toAdd == null || toAdd.getType().isAir() || toAdd.getAmount() <= 0) return;
+                      int remaining = toAdd.getAmount();
+                      int maxStack = toAdd.getMaxStackSize();
+
+                      for (ItemStack existing : items) {
+                          if (remaining <= 0) return;
+                          if (existing.isSimilar(toAdd) && existing.getAmount() < maxStack) {
+                              int canAdd = Math.min(remaining, maxStack - existing.getAmount());
+                              existing.setAmount(existing.getAmount() + canAdd);
+                              remaining -= canAdd;
+                          }
+                      }
+
+                      while (remaining > 0 && items.size() < maxStacks()) {
+                          int stackAmt = Math.min(remaining, maxStack);
+                          ItemStack copy = toAdd.clone();
+                          copy.setAmount(stackAmt);
+                          items.add(copy);
+                          remaining -= stackAmt;
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Compile JAR
+        run: mvn clean package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudsSpawners-1.1.1
+          path: target/StrudsSpawners-1.1.1.jar
