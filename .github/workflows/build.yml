@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsSpawners
-          version: 1.1.1
+          version: 1.1.2
           main: com.strudsen.spawners.StrudsSpawners
           api-version: '1.21'
           description: Virtual stackable spawners with Bedrock-safe anti-dupe GUI, Silk Touch mining, and 2x drop rates
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsSpawners</artifactId>
-              <version>1.1.1</version>
+              <version>1.1.2</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -130,6 +130,7 @@ jobs:
           import java.lang.reflect.Method;
           import java.util.*;
           import java.util.concurrent.ThreadLocalRandom;
+          import java.util.concurrent.atomic.AtomicBoolean;
 
           public class StrudsSpawners extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
 
@@ -142,6 +143,8 @@ jobs:
 
               private final Map<String, StackedSpawner> spawners = new HashMap<>();
               private final Map<UUID, OpenSession> openMenus = new HashMap<>();
+              private final AtomicBoolean saveQueued = new AtomicBoolean(false);
+              private final Object diskLock = new Object();
 
               private NamespacedKey spawnerTypeKey;
               private NamespacedKey guiActionKey;
@@ -180,7 +183,7 @@ jobs:
                   Bukkit.getScheduler().runTaskTimer(this, this::tickLootGeneration, 100L, 100L);
                   Bukkit.getScheduler().runTaskTimer(this, this::saveAll, 2400L, 2400L);
 
-                  getLogger().info("StrudsSpawners v1.1.1 enabled! Bedrock/Java anti-dupe spawner protection active.");
+                  getLogger().info("StrudsSpawners v1.1.2 enabled! Async saves & Bedrock/Java anti-dupe protection active.");
               }
 
               @Override
@@ -190,7 +193,7 @@ jobs:
                           p.closeInventory();
                       }
                   }
-                  saveAll();
+                  saveAllSync();
               }
 
               // ==================== SCRUB LEAKED/INVALID SPAWNERS ====================
@@ -942,23 +945,72 @@ jobs:
                   }
               }
 
-              private void saveAll() {
-                  dataConfig = new YamlConfiguration();
-                  for (Map.Entry<String, StackedSpawner> entry : spawners.entrySet()) {
-                      String key = entry.getKey();
-                      StackedSpawner ss = entry.getValue();
-                      dataConfig.set(key + ".world", ss.worldName);
-                      dataConfig.set(key + ".x", ss.x);
-                      dataConfig.set(key + ".y", ss.y);
-                      dataConfig.set(key + ".z", ss.z);
-                      dataConfig.set(key + ".mob", ss.mobType.name());
-                      dataConfig.set(key + ".count", ss.count);
-                      dataConfig.set(key + ".items", ss.items);
+              private static final class SpawnerSnapshot {
+                  final String key, worldName, mobName;
+                  final int x, y, z, count;
+                  final List<ItemStack> items;
+
+                  SpawnerSnapshot(String key, StackedSpawner ss) {
+                      this.key = key;
+                      this.worldName = ss.worldName;
+                      this.x = ss.x;
+                      this.y = ss.y;
+                      this.z = ss.z;
+                      this.mobName = ss.mobType.name();
+                      this.count = ss.count;
+                      this.items = new ArrayList<>(ss.items.size());
+                      for (ItemStack is : ss.items) {
+                          if (is != null && !is.getType().isAir()) {
+                              this.items.add(is.clone());
+                          }
+                      }
                   }
-                  try {
-                      dataConfig.save(dataFile);
-                  } catch (IOException e) {
-                      getLogger().severe("Failed saving spawners.yml: " + e.getMessage());
+              }
+
+              private List<SpawnerSnapshot> captureSnapshot() {
+                  List<SpawnerSnapshot> list = new ArrayList<>(spawners.size());
+                  for (Map.Entry<String, StackedSpawner> entry : spawners.entrySet()) {
+                      list.add(new SpawnerSnapshot(entry.getKey(), entry.getValue()));
+                  }
+                  return list;
+              }
+
+              private void saveAll() {
+                  if (!isEnabled()) {
+                      saveAllSync();
+                      return;
+                  }
+                  if (!saveQueued.compareAndSet(false, true)) {
+                      return;
+                  }
+                  List<SpawnerSnapshot> snapshot = captureSnapshot();
+                  Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                      saveQueued.set(false);
+                      writeSnapshotToDisk(snapshot);
+                  });
+              }
+
+              private void saveAllSync() {
+                  writeSnapshotToDisk(captureSnapshot());
+              }
+
+              private void writeSnapshotToDisk(List<SpawnerSnapshot> snapshot) {
+                  synchronized (diskLock) {
+                      YamlConfiguration out = new YamlConfiguration();
+                      for (SpawnerSnapshot snap : snapshot) {
+                          out.set(snap.key + ".world", snap.worldName);
+                          out.set(snap.key + ".x", snap.x);
+                          out.set(snap.key + ".y", snap.y);
+                          out.set(snap.key + ".z", snap.z);
+                          out.set(snap.key + ".mob", snap.mobName);
+                          out.set(snap.key + ".count", snap.count);
+                          out.set(snap.key + ".items", snap.items);
+                      }
+                      try {
+                          out.save(dataFile);
+                      } catch (IOException e) {
+                          getLogger().severe("Failed saving spawners.yml: " + e.getMessage());
+                      }
                   }
               }
 
@@ -1047,5 +1099,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsSpawners-1.1.1
-          path: target/StrudsSpawners-1.1.1.jar
+          name: StrudsSpawners-1.1.2
+          path: target/StrudsSpawners-1.1.2.jar
