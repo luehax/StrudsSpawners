@@ -402,7 +402,7 @@ jobs:
 
                   for (StackedSpawner ss : spawners.values()) {
                       Location loc = ss.toLocation();
-                      if (loc == null || !loc.getChunk().isLoaded()) continue;
+                      if (loc == null || loc.getWorld() == null || !loc.getWorld().isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
                       if (ss.isCompletelyFull()) continue;
 
                       double ratePerMinPerSpawner = 4.6 / (1.0 + Math.pow(ss.count / 650.0, 0.75));
