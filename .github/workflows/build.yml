@@ -819,7 +819,7 @@ jobs:
                   try {
                       EntityType.valueOf(raw);
                       return true;
-} catch (IllegalArgumentException e) {
+                  } catch (IllegalArgumentException e) {
                       return false;
                   }
               }
