@@ -19,10 +19,10 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsSpawners
-          version: 1.1.2
+          version: 1.1.3
           main: com.strudsen.spawners.StrudsSpawners
           api-version: '1.21'
-          description: Virtual stackable spawners with Bedrock-safe anti-dupe GUI, Silk Touch mining, and 2x drop rates
+          description: Virtual stackable spawners with auto-recovery from world blocks, async saves, and Bedrock-safe GUI
           softdepend: [StrudEconomy, DonutEconomy, StrudSMPCore]
           commands:
             givespawner:
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsSpawners</artifactId>
-              <version>1.1.2</version>
+              <version>1.1.3</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -183,7 +183,7 @@ jobs:
                   Bukkit.getScheduler().runTaskTimer(this, this::tickLootGeneration, 100L, 100L);
                   Bukkit.getScheduler().runTaskTimer(this, this::saveAll, 2400L, 2400L);
 
-                  getLogger().info("StrudsSpawners v1.1.2 enabled! Async saves & Bedrock/Java anti-dupe protection active.");
+                  getLogger().info("StrudsSpawners v1.1.3 enabled! Auto-recovery from world spawner blocks & async saves active.");
               }
 
               @Override
@@ -194,6 +194,19 @@ jobs:
                       }
                   }
                   saveAllSync();
+              }
+
+              // ==================== AUTO-RECOVER TRUE MOB TYPE FROM PHYSICAL BLOCK ====================
+              private boolean syncMobTypeFromBlock(StackedSpawner ss, Block block) {
+                  if (block == null || block.getType() != Material.SPAWNER) return false;
+                  if (block.getState() instanceof CreatureSpawner cs) {
+                      EntityType realType = cs.getSpawnedType();
+                      if (realType != null && realType != ss.mobType) {
+                          ss.mobType = realType;
+                          return true;
+                      }
+                  }
+                  return false;
               }
 
               // ==================== SCRUB LEAKED/INVALID SPAWNERS ====================
@@ -300,6 +313,10 @@ jobs:
                   event.setCancelled(true);
                   Player player = event.getPlayer();
                   StackedSpawner ss = getOrRegisterSpawner(block);
+                  if (syncMobTypeFromBlock(ss, block)) {
+                      saveAll();
+                  }
+
                   ItemStack hand = player.getInventory().getItemInMainHand();
 
                   if (player.isSneaking() && hand.getType() == Material.SPAWNER) {
@@ -353,6 +370,7 @@ jobs:
                   event.setExpToDrop(0);
 
                   StackedSpawner ss = getOrRegisterSpawner(block);
+                  syncMobTypeFromBlock(ss, block);
                   EntityType type = ss.mobType;
 
                   int dropAmount = player.isSneaking() ? ss.count : 1;
@@ -403,9 +421,18 @@ jobs:
               private void tickLootGeneration() {
                   if (spawners.isEmpty()) return;
 
+                  boolean repairedAny = false;
                   for (StackedSpawner ss : spawners.values()) {
                       Location loc = ss.toLocation();
                       if (loc == null || loc.getWorld() == null || !loc.getWorld().isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) continue;
+
+                      if (!ss.blockVerified) {
+                          ss.blockVerified = true;
+                          if (syncMobTypeFromBlock(ss, loc.getBlock())) {
+                              repairedAny = true;
+                          }
+                      }
+
                       if (ss.isCompletelyFull()) continue;
 
                       double ratePerMinPerSpawner = 4.6 / (1.0 + Math.pow(ss.count / 650.0, 0.75));
@@ -418,6 +445,10 @@ jobs:
 
                       ss.fractionalProgress -= wholeCycles;
                       generateDropsForMob(ss, wholeCycles);
+                  }
+
+                  if (repairedAny) {
+                      saveAll();
                   }
 
                   for (Map.Entry<UUID, OpenSession> entry : new HashMap<>(openMenus).entrySet()) {
@@ -926,11 +957,15 @@ jobs:
                       int y = sec.getInt("y");
                       int z = sec.getInt("z");
                       int count = Math.max(1, sec.getInt("count", 1));
+                      String rawType = sec.getString("type");
+                      if (rawType == null || rawType.isBlank()) {
+                          rawType = sec.getString("mob", "SKELETON");
+                      }
                       EntityType type;
                       try {
-                          type = EntityType.valueOf(sec.getString("mob", "PIG"));
+                          type = EntityType.valueOf(rawType);
                       } catch (IllegalArgumentException e) {
-                          type = EntityType.PIG;
+                          type = EntityType.SKELETON;
                       }
                       StackedSpawner ss = new StackedSpawner(world, x, y, z, type, count);
                       List<?> rawList = sec.getList("items");
@@ -1002,7 +1037,7 @@ jobs:
                           out.set(snap.key + ".x", snap.x);
                           out.set(snap.key + ".y", snap.y);
                           out.set(snap.key + ".z", snap.z);
-                          out.set(snap.key + ".mob", snap.mobName);
+                          out.set(snap.key + ".type", snap.mobName);
                           out.set(snap.key + ".count", snap.count);
                           out.set(snap.key + ".items", snap.items);
                       }
@@ -1026,8 +1061,9 @@ jobs:
               private static class StackedSpawner {
                   final String worldName;
                   final int x, y, z;
-                  final EntityType mobType;
+                  EntityType mobType;
                   int count;
+                  boolean blockVerified = false;
                   double fractionalProgress = 0.0;
                   final List<ItemStack> items = new ArrayList<>();
 
@@ -1099,5 +1135,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsSpawners-1.1.2
-          path: target/StrudsSpawners-1.1.2.jar
+          name: StrudsSpawners-1.1.3
+          path: target/StrudsSpawners-1.1.3.jar
