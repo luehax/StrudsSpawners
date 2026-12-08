@@ -19,15 +19,19 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsSpawners
-          version: 1.1.3
+          version: 1.1.4
           main: com.strudsen.spawners.StrudsSpawners
           api-version: '1.21'
-          description: Virtual stackable spawners with auto-recovery from world blocks, async saves, and Bedrock-safe GUI
+          description: Virtual stackable spawners with auto-recovery from world blocks & items, async saves, and Bedrock-safe GUI
           softdepend: [StrudEconomy, DonutEconomy, StrudSMPCore]
           commands:
             givespawner:
               description: Give a custom stacked spawner item
               usage: /givespawner <player> <mob> [amount]
+              permission: strudsspawners.admin
+            fixspawners:
+              description: Force-repair loaded spawners from their physical world blocks
+              usage: /fixspawners
               permission: strudsspawners.admin
           permissions:
             strudsspawners.admin:
@@ -42,7 +46,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsSpawners</artifactId>
-              <version>1.1.3</version>
+              <version>1.1.4</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -178,12 +182,15 @@ jobs:
                       getCommand("givespawner").setExecutor(this);
                       getCommand("givespawner").setTabCompleter(this);
                   }
+                  if (getCommand("fixspawners") != null) {
+                      getCommand("fixspawners").setExecutor(this);
+                  }
                   getServer().getPluginManager().registerEvents(this, this);
 
                   Bukkit.getScheduler().runTaskTimer(this, this::tickLootGeneration, 100L, 100L);
                   Bukkit.getScheduler().runTaskTimer(this, this::saveAll, 2400L, 2400L);
 
-                  getLogger().info("StrudsSpawners v1.1.3 enabled! Auto-recovery from world spawner blocks & async saves active.");
+                  getLogger().info("StrudsSpawners v1.1.4 enabled! Auto-recovery from world spawner blocks & items active.");
               }
 
               @Override
@@ -196,12 +203,60 @@ jobs:
                   saveAllSync();
               }
 
-              // ==================== AUTO-RECOVER TRUE MOB TYPE FROM PHYSICAL BLOCK ====================
-              private boolean syncMobTypeFromBlock(StackedSpawner ss, Block block) {
-                  if (block == null || block.getType() != Material.SPAWNER) return false;
+              // ==================== AUTO-RECOVER TRUE MOB TYPE FROM PHYSICAL BLOCK & ITEMS ====================
+              private EntityType readBlockMobType(Block block) {
+                  if (block == null || block.getType() != Material.SPAWNER) return null;
                   if (block.getState() instanceof CreatureSpawner cs) {
-                      EntityType realType = cs.getSpawnedType();
-                      if (realType != null && realType != ss.mobType) {
+                      EntityType t = cs.getSpawnedType();
+                      if (t != null) return t;
+                  }
+                  return null;
+              }
+
+              private EntityType inferMobFromItems(List<ItemStack> items) {
+                  if (items == null || items.isEmpty()) return null;
+                  for (ItemStack is : items) {
+                      if (is == null || is.getType().isAir()) continue;
+                      switch (is.getType()) {
+                          case BLAZE_ROD -> { return EntityType.BLAZE; }
+                          case ENDER_PEARL -> { return EntityType.ENDERMAN; }
+                          case WITHER_SKELETON_SKULL, COAL -> { return EntityType.WITHER_SKELETON; }
+                          case IRON_INGOT, POPPY -> { return EntityType.IRON_GOLEM; }
+                          case GUNPOWDER -> { return EntityType.CREEPER; }
+                          case STRING, SPIDER_EYE -> { return EntityType.SPIDER; }
+                          case GOLD_NUGGET, GOLD_INGOT -> { return EntityType.ZOMBIFIED_PIGLIN; }
+                          case ROTTEN_FLESH -> { return EntityType.ZOMBIE; }
+                          case SLIME_BALL -> { return EntityType.SLIME; }
+                          case MAGMA_CREAM -> { return EntityType.MAGMA_CUBE; }
+                          case PRISMARINE_SHARD, PRISMARINE_CRYSTALS -> { return EntityType.GUARDIAN; }
+                          case GHAST_TEAR -> { return EntityType.GHAST; }
+                          case SHULKER_SHELL -> { return EntityType.SHULKER; }
+                          case BEEF, LEATHER -> { return EntityType.COW; }
+                          case MUTTON, WHITE_WOOL -> { return EntityType.SHEEP; }
+                          case CHICKEN, FEATHER -> { return EntityType.CHICKEN; }
+                          case GLOWSTONE_DUST, REDSTONE, SUGAR, GLASS_BOTTLE -> { return EntityType.WITCH; }
+                          default -> {}
+                      }
+                  }
+                  return null;
+              }
+
+              private boolean syncMobTypeFromBlock(StackedSpawner ss, Block block) {
+                  EntityType realType = readBlockMobType(block);
+                  if (realType != null && realType != EntityType.PIG) {
+                      if (ss.mobType != realType) {
+                          ss.mobType = realType;
+                          return true;
+                      }
+                      return false;
+                  }
+                  if (ss.mobType == null || ss.mobType == EntityType.PIG) {
+                      EntityType inferred = inferMobFromItems(ss.items);
+                      if (inferred != null && inferred != ss.mobType) {
+                          ss.mobType = inferred;
+                          return true;
+                      }
+                      if (ss.mobType == null && realType != null) {
                           ss.mobType = realType;
                           return true;
                       }
@@ -788,13 +843,39 @@ jobs:
                   };
               }
 
-              // ==================== /GIVESPAWNER ADMIN COMMAND ====================
+              // ==================== ADMIN COMMANDS ====================
               @Override
               public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
                   if (!sender.hasPermission("strudsspawners.admin")) {
                       sender.sendMessage(Component.text("No permission.", NamedTextColor.RED));
                       return true;
                   }
+
+                  if (command.getName().equalsIgnoreCase("fixspawners")) {
+                      int fixed = 0;
+                      int checked = 0;
+                      for (StackedSpawner ss : spawners.values()) {
+                          Location loc = ss.toLocation();
+                          if (loc == null || loc.getWorld() == null) continue;
+                          if (loc.getWorld().isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) {
+                              checked++;
+                              ss.blockVerified = true;
+                              if (syncMobTypeFromBlock(ss, loc.getBlock())) {
+                                  fixed++;
+                              }
+                          } else if (ss.mobType == EntityType.PIG) {
+                              EntityType inferred = inferMobFromItems(ss.items);
+                              if (inferred != null) {
+                                  ss.mobType = inferred;
+                                  fixed++;
+                              }
+                          }
+                      }
+                      if (fixed > 0) saveAll();
+                      sender.sendMessage(Component.text("[StrudsSpawners v1.1.4] Checked " + checked + " loaded spawners and repaired " + fixed + " spawners!", NamedTextColor.GREEN));
+                      return true;
+                  }
+
                   if (args.length < 2) {
                       sender.sendMessage(Component.text("Usage: /givespawner <player> <mob> [amount]", NamedTextColor.YELLOW));
                       return true;
@@ -909,10 +990,8 @@ jobs:
                   String key = locKey(block.getLocation());
                   StackedSpawner existing = spawners.get(key);
                   if (existing != null) return existing;
-                  EntityType type = EntityType.PIG;
-                  if (block.getState() instanceof CreatureSpawner cs && cs.getSpawnedType() != null) {
-                      type = cs.getSpawnedType();
-                  }
+                  EntityType type = readBlockMobType(block);
+                  if (type == null) type = EntityType.PIG;
                   StackedSpawner created = new StackedSpawner(block.getLocation(), type, 1);
                   spawners.put(key, created);
                   return created;
@@ -959,13 +1038,13 @@ jobs:
                       int count = Math.max(1, sec.getInt("count", 1));
                       String rawType = sec.getString("type");
                       if (rawType == null || rawType.isBlank()) {
-                          rawType = sec.getString("mob", "SKELETON");
+                          rawType = sec.getString("mob", "PIG");
                       }
                       EntityType type;
                       try {
                           type = EntityType.valueOf(rawType);
                       } catch (IllegalArgumentException e) {
-                          type = EntityType.SKELETON;
+                          type = EntityType.PIG;
                       }
                       StackedSpawner ss = new StackedSpawner(world, x, y, z, type, count);
                       List<?> rawList = sec.getList("items");
@@ -974,6 +1053,12 @@ jobs:
                               if (o instanceof ItemStack is && !is.getType().isAir() && is.getType() != Material.SPAWNER) {
                                   ss.items.add(is);
                               }
+                          }
+                      }
+                      if (ss.mobType == EntityType.PIG) {
+                          EntityType inferred = inferMobFromItems(ss.items);
+                          if (inferred != null) {
+                              ss.mobType = inferred;
                           }
                       }
                       spawners.put(key, ss);
@@ -1135,5 +1220,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsSpawners-1.1.3
-          path: target/StrudsSpawners-1.1.3.jar
+          name: StrudsSpawners-1.1.4
+          path: target/StrudsSpawners-1.1.4.jar
