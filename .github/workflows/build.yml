@@ -131,6 +131,7 @@ jobs:
 
           import java.io.File;
           import java.io.IOException;
+          import java.lang.reflect.Field;
           import java.lang.reflect.Method;
           import java.util.*;
           import java.util.concurrent.ThreadLocalRandom;
@@ -162,6 +163,23 @@ jobs:
                   SpawnerGuiHolder(String spawnerKey, int page) {
                       this.spawnerKey = spawnerKey;
                       this.page = page;
+                  }
+
+                  @Override
+                  public @NotNull Inventory getInventory() {
+                      return inventory;
+                  }
+              }
+
+              private static final class DropFilterGuiHolder implements InventoryHolder {
+                  final String spawnerKey;
+                  final int returnPage;
+                  final Map<Integer, Material> slotMaterials = new HashMap<>();
+                  Inventory inventory;
+
+                  DropFilterGuiHolder(String spawnerKey, int returnPage) {
+                      this.spawnerKey = spawnerKey;
+                      this.returnPage = returnPage;
                   }
 
                   @Override
@@ -632,10 +650,15 @@ jobs:
                       inv.setItem(slot, filler);
                   }
 
+                  long estWorth = calculateTotalLootWorth(ss.items);
                   inv.setItem(48, createGuiButton(
                           Material.GOLD_INGOT,
                           Component.text("Sell All", NamedTextColor.GOLD, TextDecoration.BOLD),
-                          List.of(Component.text("Click to sell all " + ss.items.size() + " stored stacks", NamedTextColor.GRAY)),
+                          List.of(
+                                  Component.text("Click to sell all " + ss.items.size() + " stored stacks", NamedTextColor.GRAY),
+                                  Component.text("Live Market Value: ", NamedTextColor.GRAY)
+                                          .append(Component.text(formatMoney(estWorth), NamedTextColor.GREEN, TextDecoration.BOLD))
+                          ),
                           "SELL_ALL"
                   ));
 
@@ -647,16 +670,28 @@ jobs:
                           Component.text(ss.count + " " + prettyMob + " Spawner", NamedTextColor.GREEN),
                           List.of(
                                   Component.text("(" + percent + "% filled)", NamedTextColor.GREEN),
-                                  Component.text("Page " + (safePage + 1) + " / " + maxPages + " (" + ss.items.size() + "/" + ss.maxStacks() + " stacks)", NamedTextColor.GRAY)
+                                  Component.text("Page " + (safePage + 1) + " / " + maxPages + " (" + ss.items.size() + "/" + ss.maxStacks() + " stacks)", NamedTextColor.GRAY),
+                                  Component.text("Right-Click any item to drop ALL of it", NamedTextColor.YELLOW),
+                                  Component.text("Shift-Click any item to collect ALL of it", NamedTextColor.AQUA)
                           ),
                           "INFO"
                   ));
 
                   inv.setItem(50, createGuiButton(
                           Material.DROPPER,
-                          Component.text("Drop Loot", NamedTextColor.WHITE),
-                          List.of(Component.text("Click to drop all loot on the page", NamedTextColor.GRAY, TextDecoration.ITALIC)),
+                          Component.text("Drop Page", NamedTextColor.WHITE),
+                          List.of(Component.text("Click to drop all loot on this page", NamedTextColor.GRAY, TextDecoration.ITALIC)),
                           "DROP_PAGE"
+                  ));
+
+                  inv.setItem(51, createGuiButton(
+                          Material.HOPPER,
+                          Component.text("Drop Specific Item", NamedTextColor.YELLOW, TextDecoration.BOLD),
+                          List.of(
+                                  Component.text("Choose 1 item type to drop or collect ALL of", NamedTextColor.GRAY),
+                                  Component.text("Example: Drop only Bones, keep Arrows!", NamedTextColor.AQUA)
+                          ),
+                          "OPEN_DROP_FILTER"
                   ));
 
                   if (safePage > 0) {
@@ -678,9 +713,117 @@ jobs:
                   }
               }
 
+              public void openDropFilterGUI(Player player, StackedSpawner ss, int returnPage) {
+                  String key = locKey(ss.toLocation());
+                  DropFilterGuiHolder holder = new DropFilterGuiHolder(key, returnPage);
+                  Inventory inv = Bukkit.createInventory(holder, 27, Component.text("Drop Specific Item", NamedTextColor.DARK_PURPLE, TextDecoration.BOLD));
+                  holder.inventory = inv;
+
+                  ItemStack filler = createGuiButton(Material.BLACK_STAINED_GLASS_PANE, Component.text(" "), List.of(), "NONE");
+                  for (int i = 0; i < 27; i++) inv.setItem(i, filler);
+
+                  Map<Material, Integer> counts = new LinkedHashMap<>();
+                  Map<Material, Integer> stacks = new LinkedHashMap<>();
+                  for (ItemStack item : ss.items) {
+                      if (item == null || item.getType().isAir() || item.getType() == Material.SPAWNER) continue;
+                      counts.merge(item.getType(), item.getAmount(), Integer::sum);
+                      stacks.merge(item.getType(), 1, Integer::sum);
+                  }
+
+                  int[] itemSlots = {10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7};
+                  int idx = 0;
+                  for (Map.Entry<Material, Integer> entry : counts.entrySet()) {
+                      if (idx >= itemSlots.length) break;
+                      Material mat = entry.getKey();
+                      int totalAmt = entry.getValue();
+                      int stackCount = stacks.getOrDefault(mat, 1);
+                      int slot = itemSlots[idx++];
+
+                      long unitWorth = getLiveUnitWorth(new ItemStack(mat, 1));
+                      List<Component> lore = new ArrayList<>();
+                      lore.add(Component.text("Stored: ", NamedTextColor.GRAY)
+                              .append(Component.text(String.format(Locale.US, "%,d", totalAmt) + " (" + stackCount + " stacks)", NamedTextColor.YELLOW)));
+                      if (unitWorth > 0L) {
+                          lore.add(Component.text("Market Value: ", NamedTextColor.GRAY)
+                                  .append(Component.text(formatMoney(unitWorth * totalAmt), NamedTextColor.GREEN)));
+                      }
+                      lore.add(Component.empty());
+                      lore.add(Component.text("Left-Click: ", NamedTextColor.GOLD, TextDecoration.BOLD)
+                              .append(Component.text("Drop ALL " + formatMatName(mat), NamedTextColor.WHITE)));
+                      lore.add(Component.text("Right-Click: ", NamedTextColor.AQUA, TextDecoration.BOLD)
+                              .append(Component.text("Collect ALL into inventory", NamedTextColor.WHITE)));
+
+                      inv.setItem(slot, createGuiButton(mat, Component.text(formatMatName(mat), NamedTextColor.YELLOW, TextDecoration.BOLD), lore, "DROP_SPECIFIC"));
+                      holder.slotMaterials.put(slot, mat);
+                  }
+
+                  if (counts.isEmpty()) {
+                      inv.setItem(13, createGuiButton(Material.BARRIER, Component.text("Spawner is Empty", NamedTextColor.RED), List.of(), "NONE"));
+                  }
+
+                  inv.setItem(22, createGuiButton(Material.ARROW, Component.text("Back to Spawner", NamedTextColor.YELLOW), List.of(), "FILTER_BACK"));
+                  player.openInventory(inv);
+              }
+
+              private void dropAllOfMaterial(Player player, StackedSpawner ss, Material targetMat) {
+                  Location dropLoc = player.getLocation().add(0, 0.5, 0);
+                  int droppedItems = 0;
+                  int droppedStacks = 0;
+                  Iterator<ItemStack> it = ss.items.iterator();
+                  while (it.hasNext()) {
+                      ItemStack item = it.next();
+                      if (item != null && item.getType() == targetMat) {
+                          droppedItems += item.getAmount();
+                          droppedStacks++;
+                          player.getWorld().dropItemNaturally(dropLoc, item.clone());
+                          it.remove();
+                      }
+                  }
+                  if (droppedStacks > 0) {
+                      saveAll();
+                      player.playSound(player.getLocation(), Sound.BLOCK_DISPENSER_DISPENSE, 1f, 1.15f);
+                      player.sendMessage(Component.text("Dropped all ", NamedTextColor.GREEN)
+                              .append(Component.text(String.format(Locale.US, "%,d", droppedItems) + "x " + formatMatName(targetMat), NamedTextColor.GOLD, TextDecoration.BOLD))
+                              .append(Component.text(" (" + droppedStacks + " stacks)!", NamedTextColor.GRAY)));
+                  }
+              }
+
+              private void collectAllOfMaterial(Player player, StackedSpawner ss, Material targetMat) {
+                  int collectedItems = 0;
+                  List<ItemStack> remainingInSpawner = new ArrayList<>();
+                  for (ItemStack item : ss.items) {
+                      if (item == null || item.getType() != targetMat) {
+                          remainingInSpawner.add(item);
+                          continue;
+                      }
+                      int before = item.getAmount();
+                      Map<Integer, ItemStack> leftover = player.getInventory().addItem(item.clone());
+                      if (leftover.isEmpty()) {
+                          collectedItems += before;
+                      } else {
+                          for (ItemStack rem : leftover.values()) {
+                              collectedItems += (before - rem.getAmount());
+                              remainingInSpawner.add(rem);
+                          }
+                      }
+                  }
+                  ss.items.clear();
+                  ss.items.addAll(remainingInSpawner);
+                  if (collectedItems > 0) {
+                      saveAll();
+                      player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.85f, 1.3f);
+                      player.sendMessage(Component.text("Collected ", NamedTextColor.GREEN)
+                              .append(Component.text(String.format(Locale.US, "%,d", collectedItems) + "x " + formatMatName(targetMat), NamedTextColor.AQUA, TextDecoration.BOLD))
+                              .append(Component.text(" into your inventory!", NamedTextColor.GREEN)));
+                  } else {
+                      player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      player.sendMessage(Component.text("Your inventory is full!", NamedTextColor.RED));
+                  }
+              }
+
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onInventoryDrag(InventoryDragEvent event) {
-                  if (event.getInventory().getHolder() instanceof SpawnerGuiHolder) {
+                  if (event.getInventory().getHolder() instanceof SpawnerGuiHolder || event.getInventory().getHolder() instanceof DropFilterGuiHolder) {
                       event.setCancelled(true);
                   }
               }
@@ -689,7 +832,34 @@ jobs:
               public void onInventoryClick(InventoryClickEvent event) {
                   if (!(event.getWhoClicked() instanceof Player player)) return;
 
-                  if (!(event.getView().getTopInventory().getHolder() instanceof SpawnerGuiHolder holder)) {
+                  InventoryHolder topHolder = event.getView().getTopInventory().getHolder();
+                  if (topHolder instanceof DropFilterGuiHolder filterHolder) {
+                      event.setCancelled(true);
+                      if (event.getClickedInventory() == null || event.getClickedInventory() != event.getView().getTopInventory()) return;
+                      StackedSpawner ss = spawners.get(filterHolder.spawnerKey);
+                      if (ss == null) { player.closeInventory(); return; }
+
+                      ItemStack clicked = event.getCurrentItem();
+                      if (clicked == null || !clicked.hasItemMeta()) return;
+                      String act = clicked.getItemMeta().getPersistentDataContainer().get(guiActionKey, PersistentDataType.STRING);
+                      if ("FILTER_BACK".equals(act)) {
+                          player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                          openSpawnerGUI(player, ss, filterHolder.returnPage);
+                          return;
+                      }
+                      Material chosenMat = filterHolder.slotMaterials.get(event.getRawSlot());
+                      if (chosenMat != null) {
+                          if (event.isRightClick() || event.isShiftClick()) {
+                              collectAllOfMaterial(player, ss, chosenMat);
+                          } else {
+                              dropAllOfMaterial(player, ss, chosenMat);
+                          }
+                          openDropFilterGUI(player, ss, filterHolder.returnPage);
+                      }
+                      return;
+                  }
+
+                  if (!(topHolder instanceof SpawnerGuiHolder holder)) {
                       return;
                   }
 
@@ -716,15 +886,23 @@ jobs:
                   if (slot >= 0 && slot < PAGE_SLOTS) {
                       int idx = session.page * PAGE_SLOTS + slot;
                       if (idx < ss.items.size()) {
-                          ItemStack taken = ss.items.remove(idx);
-                          if (taken != null && taken.getType() != Material.SPAWNER && !taken.getType().isAir()) {
-                              Map<Integer, ItemStack> leftover = player.getInventory().addItem(taken);
-                              for (ItemStack rem : leftover.values()) {
-                                  player.getWorld().dropItemNaturally(player.getLocation(), rem);
+                          ItemStack targetItem = ss.items.get(idx);
+                          if (targetItem != null && targetItem.getType() != Material.SPAWNER && !targetItem.getType().isAir()) {
+                              Material mat = targetItem.getType();
+                              if (event.isRightClick() || event.getClick() == org.bukkit.event.inventory.ClickType.DROP || event.getClick() == org.bukkit.event.inventory.ClickType.CONTROL_DROP) {
+                                  dropAllOfMaterial(player, ss, mat);
+                              } else if (event.isShiftClick()) {
+                                  collectAllOfMaterial(player, ss, mat);
+                              } else {
+                                  ItemStack taken = ss.items.remove(idx);
+                                  Map<Integer, ItemStack> leftover = player.getInventory().addItem(taken);
+                                  for (ItemStack rem : leftover.values()) {
+                                      player.getWorld().dropItemNaturally(player.getLocation(), rem);
+                                  }
+                                  player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.7f, 1.2f);
+                                  saveAll();
                               }
-                              player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.7f, 1.2f);
                           }
-                          saveAll();
                           renderSpawnerInventory(holder.inventory, ss, session.page);
                       }
                       return;
@@ -753,6 +931,10 @@ jobs:
                           session.page = 0;
                           holder.page = 0;
                           renderSpawnerInventory(holder.inventory, ss, 0);
+                      }
+                      case "OPEN_DROP_FILTER" -> {
+                          player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 1.2f);
+                          openDropFilterGUI(player, ss, session.page);
                       }
                       case "DROP_PAGE" -> {
                           int start = session.page * PAGE_SLOTS;
@@ -798,38 +980,87 @@ jobs:
                   }
               }
 
-              // ==================== ECONOMY SELL INTEGRATION ====================
-              private double sellAllLootToEconomy(Player player, StackedSpawner ss) {
+              // ==================== LIVE DYNAMIC MARKET ECONOMY SELL INTEGRATION ====================
+              private long getLiveUnitWorth(ItemStack item) {
+                  if (item == null || item.getType().isAir() || item.getType() == Material.SPAWNER) return 0L;
                   Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
                   if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
-                  double total = 0.0;
-
                   if (eco != null && eco.isEnabled()) {
+                      // 1. Primary: StrudOrdersAndAhRevamp live dynamic market /worth engine
+                      try {
+                          Class<?> revampCls = Class.forName(eco.getClass().getPackageName() + ".StrudOrdersAndAhRevamp", true, eco.getClass().getClassLoader());
+                          Field instField = revampCls.getDeclaredField("INSTANCE");
+                          instField.setAccessible(true);
+                          Object inst = instField.get(null);
+                          if (inst != null) {
+                              Method getUnit = revampCls.getDeclaredMethod("getUnitItemWorth", ItemStack.class);
+                              getUnit.setAccessible(true);
+                              Object res = getUnit.invoke(inst, item);
+                              if (res instanceof Number n && n.longValue() > 0L) {
+                                  return n.longValue();
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+                      // 2. Fallback: base economy price manager
                       try {
                           Method getPrices = eco.getClass().getMethod("getPrices");
                           Object priceManager = getPrices.invoke(eco);
                           Method sellUnit = priceManager.getClass().getMethod("sellUnit", ItemStack.class);
-
-                          for (ItemStack item : ss.items) {
-                              if (item == null || item.getType().isAir() || item.getType() == Material.SPAWNER) continue;
-                              Object unitObj = sellUnit.invoke(priceManager, item);
-                              double unit = (unitObj instanceof Double d && d > 0) ? d : getFallbackPrice(item.getType());
-                              total += unit * item.getAmount();
+                          Object unitObj = sellUnit.invoke(priceManager, item);
+                          if (unitObj instanceof Number n && n.doubleValue() > 0.0) {
+                              return Math.max(1L, Math.round(n.doubleValue()));
                           }
-
-                          long payout = Math.max(1L, Math.round(total));
-                          Method deposit = eco.getClass().getMethod("deposit", UUID.class, long.class);
-                          deposit.invoke(eco, player.getUniqueId(), payout);
-                          return payout;
-                      } catch (Exception ignored) {}
+                      } catch (Throwable ignored) {}
                   }
+                  return (long) Math.max(1.0, getFallbackPrice(item.getType()));
+              }
 
-                  for (ItemStack item : ss.items) {
-                      if (item != null && !item.getType().isAir() && item.getType() != Material.SPAWNER) {
-                          total += getFallbackPrice(item.getType()) * item.getAmount();
-                      }
+              private long calculateTotalLootWorth(List<ItemStack> items) {
+                  long total = 0L;
+                  Map<Material, Long> unitCache = new EnumMap<>(Material.class);
+                  for (ItemStack item : items) {
+                      if (item == null || item.getType().isAir() || item.getType() == Material.SPAWNER) continue;
+                      long unit = unitCache.computeIfAbsent(item.getType(), m -> getLiveUnitWorth(item));
+                      total += unit * item.getAmount();
                   }
                   return total;
+              }
+
+              private double sellAllLootToEconomy(Player player, StackedSpawner ss) {
+                  long payout = calculateTotalLootWorth(ss.items);
+                  if (payout <= 0L) return 0.0;
+
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
+                  if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  if (eco != null && eco.isEnabled()) {
+                      try {
+                          Method deposit = eco.getClass().getMethod("deposit", UUID.class, long.class);
+                          deposit.invoke(eco, player.getUniqueId(), payout);
+                      } catch (Exception ignored) {}
+                  }
+                  return payout;
+              }
+
+              private String formatMoney(long amount) {
+                  if (amount >= 1_000_000_000_000L) return "$" + trimNum(amount / 1_000_000_000_000.0) + "T";
+                  if (amount >= 1_000_000_000L) return "$" + trimNum(amount / 1_000_000_000.0) + "B";
+                  if (amount >= 1_000_000L) return "$" + trimNum(amount / 1_000_000.0) + "M";
+                  if (amount >= 1_000L) return "$" + trimNum(amount / 1_000.0) + "K";
+                  return "$" + amount;
+              }
+
+              private String trimNum(double d) {
+                  String s = String.format(Locale.US, "%.2f", d);
+                  while (s.contains(".") && (s.endsWith("0") || s.endsWith("."))) s = s.substring(0, s.length() - 1);
+                  return s;
+              }
+
+              private String formatMatName(Material mat) {
+                  StringBuilder sb = new StringBuilder();
+                  for (String p : mat.name().toLowerCase(Locale.ROOT).split("_")) {
+                      if (!p.isEmpty()) sb.append(Character.toUpperCase(p.charAt(0))).append(p.substring(1)).append(" ");
+                  }
+                  return sb.toString().trim();
               }
 
               private double getFallbackPrice(Material mat) {
